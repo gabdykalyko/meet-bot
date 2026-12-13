@@ -155,6 +155,7 @@ assert "🏁 Выбрать день по голосованию" in [b.text for
 
 class FakeBot:
     username = "hokage_meet_bot"
+    id = 4242
 
     def __init__(self):
         self.sent, self.edits, self.admins, self.replied_to = [], [], set(), []
@@ -313,5 +314,38 @@ assert newest()["organizer_name"] == "Бота"
 u, _ = group_update(5, "Бота", text="@hokage_meet_bot", reply_to=NS(text="Каток в вс", caption=None, message_id=557, sender_chat=NS(id=CHAT, title="Герои БК"), from_user=NS(id=1087968824, full_name="Group", is_bot=True)))
 run(bot.on_mention(u, ctx))
 assert newest()["organizer_name"] == "Герои БК" and bot.rsvps(conn, newest()["id"])[bot.GO] == []
+
+# --- replies to a card
+poker = bot.create_meet(conn, CHAT, "Покер", 5, "Бота")
+conn.execute("UPDATE meets SET message_id = 321 WHERE id = ?", (poker,))
+card = NS(message_id=321, from_user=NS(id=4242, is_bot=True), text="📅 Покер", caption=None, sender_chat=None)
+u, replies = group_update(2, "Олег", text="Среда", reply_to=card)
+run(bot.on_card_reply(u, ctx))
+assert "💡 Олег предлагает: Ср" in replies[0] and bot.get_meet(conn, poker)["date"] is None  # a suggestion only
+u, replies = group_update(2, "Олег", text="ахаха", reply_to=card)
+run(bot.on_card_reply(u, ctx))
+assert replies == []  # chat talk: nothing
+u, replies = group_update(5, "Бота", text="давай в среду в 20:00", reply_to=card)
+run(bot.on_card_reply(u, ctx))  # the organizer sets it straight away
+meet = bot.get_meet(conn, poker)
+assert meet["date"].weekday() == 2 and meet["time"] == T(20, 0) and replies[0].startswith("🕖 Записал: Ср")
+u, replies = group_update(1087968824, "Group", sender_chat=NS(id=CHAT, title="Герои БК"), text="19:30", reply_to=card)
+run(bot.on_card_reply(u, ctx))  # an anonymous admin counts as the organizer
+assert bot.get_meet(conn, poker)["time"] == T(19, 30)
+# accepting a suggestion: only the organizer or an admin
+run(bot.accept_when(tap(f"w:{poker}:20261218:-", 7, "Ами"), ctx))
+assert answers[-1].startswith("Принять может") and bot.get_meet(conn, poker)["date"] != D(2026, 12, 18)
+run(bot.accept_when(tap(f"w:{poker}:20261218:-", 5, "Бота"), ctx))
+meet = bot.get_meet(conn, poker)
+assert meet["date"] == D(2026, 12, 18) and meet["time"] == T(19, 30) and answers[-1][1] == "✅ Принято: Пт, 18 декабря, 19:30"
+assert bot.when_code(D(2026, 12, 18), None) == ("20261218", "-")
+# a reply to someone else's message is not about a card; a mention in reply to a card makes no new meetup
+u, replies = group_update(5, "Бота", text="среда", reply_to=NS(message_id=1, from_user=NS(id=2, is_bot=False)))
+run(bot.on_card_reply(u, ctx))
+assert replies == []
+count = conn.execute("SELECT COUNT(*) FROM meets").fetchone()[0]
+u, replies = group_update(5, "Бота", text="@hokage_meet_bot среда", reply_to=card)
+run(bot.on_mention(u, ctx))
+assert conn.execute("SELECT COUNT(*) FROM meets").fetchone()[0] == count
 
 print("ok")

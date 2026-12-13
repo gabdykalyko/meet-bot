@@ -654,6 +654,8 @@ async def on_mention(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     if mention_tag not in text.lower():
         return
     original = message.reply_to_message
+    if original and original.from_user and original.from_user.id == context.bot.id:
+        return  # a reply to one of my cards is handled by on_card_reply
     source = (original.text or original.caption) if original else None
     own = re.sub(re.escape(mention_tag), "", text, flags=re.IGNORECASE)
     log.info("mention: reply=%s, own_text=%s", original is not None, bool(own.strip()))
@@ -895,6 +897,73 @@ async def back_or_edit(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         await query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=markup)
 
 
+def meet_by_card(conn: sqlite3.Connection, chat_id: int, message_id: int) -> dict | None:
+    row = conn.execute("SELECT id FROM meets WHERE chat_id = ? AND message_id = ?", (chat_id, message_id)).fetchone()
+    return get_meet(conn, row[0]) if row else None
+
+
+def when_code(date: dt.date | None, time: dt.time | None) -> str:
+    """Day and time packed into callback data: 20261216-1900, with "-" for a missing part."""
+    return f"{date:%Y%m%d}" if date else "-", f"{time:%H%M}" if time else "-"
+
+
+async def on_card_reply(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """A reply to a meetup card naming a day or time: the organizer's sets it, anyone else's is a suggestion."""
+    message, chat = update.effective_message, update.effective_chat
+    original = message.reply_to_message
+    if not original or not original.from_user or original.from_user.id != context.bot.id:
+        return
+    with db() as conn:
+        meet = meet_by_card(conn, chat.id, original.message_id)
+    if not meet or meet["status"] != "active":
+        return
+    today = dt.datetime.now(TZ).date()
+    when = parse_when(message.text or "", today, strict=False)
+    if not when:
+        return
+    who = sender_of(message)
+    if not who:
+        return
+    is_organizer = who[0] == meet["organizer_id"] or who[0] == chat.id or await is_admin(context.bot, chat.id, who[0])
+    date, time = when
+    if is_organizer:
+        with db() as conn:
+            set_when(conn, meet["id"], date, time)
+            meet = get_meet(conn, meet["id"])
+        await refresh_card(context, meet["id"])
+        await message.reply_text(f"🕖 Записал: {when_text(meet['date'], meet['time'], False)}")
+        return
+    day_code, time_code = when_code(date, time)
+    shown = when_text(date, time, False) if date else f"в {time:%H:%M}"
+    await message.reply_text(
+        f"💡 {esc(who[1])} предлагает: {shown}.\nОрганизатор ({esc(meet['organizer_name'])}) может принять.",
+        parse_mode=ParseMode.HTML,
+        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("✅ Принять", callback_data=f"w:{meet['id']}:{day_code}:{time_code}")]]),
+    )
+
+
+async def accept_when(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    _, meet_id, day_code, time_code = query.data.split(":")
+    with db() as conn:
+        meet = get_meet(conn, int(meet_id))
+    if not meet or meet["status"] != "active":
+        await query.answer("Эта встреча уже закрыта.", show_alert=True)
+        return
+    if not await can_edit(context.bot, meet, query.from_user.id):
+        await query.answer("Принять может организатор или админ группы.", show_alert=True)
+        return
+    date = dt.datetime.strptime(day_code, "%Y%m%d").date() if day_code != "-" else None
+    time = dt.datetime.strptime(time_code, "%H%M").time() if time_code != "-" else None
+    with db() as conn:
+        set_when(conn, meet["id"], date, time)
+        meet = get_meet(conn, meet["id"])
+    await query.answer("Принято ✅")
+    await refresh_card(context, meet["id"])
+    with contextlib.suppress(BadRequest):
+        await query.edit_message_text(f"✅ Принято: {when_text(meet['date'], meet['time'], False)}")
+
+
 async def organizer_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     query = update.callback_query
     _, meet_id, user_id = query.data.split(":")
@@ -986,6 +1055,9 @@ def main() -> None:
     app.add_handler(CallbackQueryHandler(rsvp_button, pattern=r"^r:\d+:\w+$"))
     app.add_handler(CallbackQueryHandler(back_or_edit, pattern=r"^e:\d+:[\w?]+$"))
     app.add_handler(CallbackQueryHandler(organizer_button, pattern=r"^o:\d+:-?\d+$"))
+    app.add_handler(CallbackQueryHandler(accept_when, pattern=r"^w:\d+:(\d{8}|-):(\d{4}|-)$"))
+    # replies to a card are looked at separately (group 1), so a reply that also mentions the bot reaches both
+    app.add_handler(MessageHandler(filters.ChatType.GROUPS & filters.REPLY & filters.TEXT & ~filters.COMMAND, on_card_reply), group=1)
     app.add_handler(PollAnswerHandler(poll_answer))
     app.add_handler(
         MessageHandler(
