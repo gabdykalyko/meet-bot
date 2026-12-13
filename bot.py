@@ -389,12 +389,42 @@ def edit_menu(meet: dict) -> tuple[str, InlineKeyboardMarkup]:
         rows.append([InlineKeyboardButton("🏁 Выбрать день по голосованию", callback_data=f"e:{mid}:close")])
     else:
         rows.append([InlineKeyboardButton("🗳 Голосование за день", callback_data=f"e:{mid}:vote")])
-    rows.append([InlineKeyboardButton("🙋 Организатор — я", callback_data=f"e:{mid}:me")])
+    rows.append([InlineKeyboardButton("👤 Сменить организатора", callback_data=f"e:{mid}:org")])
     rows.append([InlineKeyboardButton("🚫 Отменить встречу", callback_data=f"e:{mid}:cancel?")])
     return f"Что меняем во встрече «{esc(meet['title'])}»?", InlineKeyboardMarkup(rows)
 
 
 # --- date vote -----------------------------------------------------------------
+
+
+def organizer_menu(conn: sqlite3.Connection, meet: dict, editor_id: int) -> tuple[str, InlineKeyboardMarkup]:
+    """Pick the new organizer among those who answered (coming first), or take it yourself."""
+    mid = meet["id"]
+    people = rsvps(conn, mid)
+    rows = []
+    for status in (GO, MAYBE, NO):
+        for user_id, name in people[status]:
+            if user_id != meet["organizer_id"]:
+                rows.append([InlineKeyboardButton(f"{RSVP_LABELS[status].split()[0]} {name}", callback_data=f"o:{mid}:{user_id}")])
+    if editor_id != meet["organizer_id"]:
+        rows.append([InlineKeyboardButton("🙋 Я", callback_data=f"o:{mid}:{editor_id}")])
+    rows.append([InlineKeyboardButton("↩️ Назад", callback_data=f"e:{mid}:back")])
+    text = f"👤 Кто организатор встречи «{esc(meet['title'])}»? Сейчас: {esc(meet['organizer_name'])}."
+    if len(rows) == 1:
+        text += "\n\nВыбрать пока не из кого: в списке появятся те, кто отметился в карточке."
+    else:
+        text += "\n\nВ списке — те, кто отметился в карточке."
+    return text, InlineKeyboardMarkup(rows)
+
+
+def set_organizer(conn: sqlite3.Connection, meet_id: int, user_id: int, editor: tuple[int, str]) -> str | None:
+    """Make someone the organizer; returns their name, or None if they aren't known for this meetup."""
+    row = conn.execute("SELECT name FROM rsvps WHERE meet_id = ? AND user_id = ?", (meet_id, user_id)).fetchone()
+    name = row[0] if row else (editor[1] if user_id == editor[0] else None)
+    if name is None:
+        return None
+    conn.execute("UPDATE meets SET organizer_id = ?, organizer_name = ? WHERE id = ?", (user_id, name, meet_id))
+    return name
 
 
 def vote_dates(today: dt.date) -> list[dt.date]:
@@ -719,11 +749,14 @@ async def edit_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             if not meet["booked"]:  # just booked: offer to add details
                 conn.execute("INSERT INTO editing (user_id, meet_id, field) VALUES (?, ?, 'booking')", (user.id, mid))
             note = "Бронь снята"
-        elif action == "me":
-            conn.execute("UPDATE meets SET organizer_id = ?, organizer_name = ? WHERE id = ?", (user.id, user.full_name, mid))
-            note = "Теперь организатор — вы"
+        elif action == "org":
+            text, markup = organizer_menu(conn, meet, user.id)
         elif action == "cancel":
             conn.execute("UPDATE meets SET status = 'cancelled' WHERE id = ?", (mid,))
+    if action == "org":
+        await query.answer()
+        await query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=markup)
+        return
     if action == "book" and not meet["booked"]:
         await query.answer("📌 Отметил бронь")
         await refresh_card(context, mid)
@@ -862,6 +895,30 @@ async def back_or_edit(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         await query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=markup)
 
 
+async def organizer_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    _, meet_id, user_id = query.data.split(":")
+    user = query.from_user
+    with db() as conn:
+        meet = get_meet(conn, int(meet_id))
+    if not meet or meet["status"] != "active":
+        await query.answer("Эта встреча уже закрыта.", show_alert=True)
+        return
+    if not await can_edit(context.bot, meet, user.id):
+        await query.answer(NOT_ALLOWED, show_alert=True)
+        return
+    with db() as conn:
+        name = set_organizer(conn, meet["id"], int(user_id), (user.id, user.full_name))
+        meet = get_meet(conn, meet["id"])
+    if not name:
+        await query.answer("Этого человека нет среди отметившихся.", show_alert=True)
+        return
+    await query.answer(f"Организатор — {name}")
+    await refresh_card(context, meet["id"])
+    text, markup = edit_menu(meet)
+    await query.edit_message_text(f"✅ Организатор теперь {esc(name)}.\n\n{text}", parse_mode=ParseMode.HTML, reply_markup=markup)
+
+
 async def poll_answer(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     answer = update.poll_answer
     voter = answer.user or answer.voter_chat
@@ -928,6 +985,7 @@ def main() -> None:
     app.add_handler(CommandHandler("meets", meets_cmd))
     app.add_handler(CallbackQueryHandler(rsvp_button, pattern=r"^r:\d+:\w+$"))
     app.add_handler(CallbackQueryHandler(back_or_edit, pattern=r"^e:\d+:[\w?]+$"))
+    app.add_handler(CallbackQueryHandler(organizer_button, pattern=r"^o:\d+:-?\d+$"))
     app.add_handler(PollAnswerHandler(poll_answer))
     app.add_handler(
         MessageHandler(

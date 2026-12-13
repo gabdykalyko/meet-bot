@@ -241,8 +241,22 @@ run(bot.back_or_edit(tap(f"e:{new}:title", 5, "Бота"), ctx))
 assert answers[-1][0] == "edit" and "Как назовём" in answers[-1][1]
 assert conn.execute("SELECT meet_id, field FROM editing WHERE user_id = 5").fetchone() == (new, "title")
 fake_bot.admins.add(6)
-run(bot.back_or_edit(tap(f"e:{anon}:me", 6, "Диана"), ctx))  # an admin takes over the anonymous meetup
+# an admin hands the anonymous meetup over: to someone who answered, or to themselves
+bot.set_rsvp(conn, anon, 7, "Ами", bot.MAYBE)
+run(bot.back_or_edit(tap(f"e:{anon}:org", 6, "Диана"), ctx))
+assert "Кто организатор" in answers[-1][1]
+text, markup = bot.organizer_menu(conn, bot.get_meet(conn, anon), 6)
+assert [b.text for row in markup.inline_keyboard for b in row] == ["🤔 Ами", "🙋 Я", "↩️ Назад"]
+assert "Выбрать пока не из кого" in bot.organizer_menu(conn, bot.get_meet(conn, new), 5)[0]
+run(bot.organizer_button(tap(f"o:{anon}:7", 6, "Диана"), ctx))
+assert bot.get_meet(conn, anon)["organizer_name"] == "Ами" and answers[-1][0] == "edit" and "Организатор теперь Ами" in answers[-1][1]
+assert "Организатор: Ами" in fake_bot.edits[-1][2]
+run(bot.organizer_button(tap(f"o:{anon}:6", 6, "Диана"), ctx))
 assert bot.get_meet(conn, anon)["organizer_name"] == "Диана"
+run(bot.organizer_button(tap(f"o:{anon}:12345", 6, "Диана"), ctx))  # a stranger can't be picked
+assert answers[-1] == "Этого человека нет среди отметившихся." and bot.get_meet(conn, anon)["organizer_name"] == "Диана"
+run(bot.organizer_button(tap(f"o:{anon}:7", 8, "Кирилл"), ctx))  # not an admin, not the organizer
+assert answers[-1].startswith("Менять встречу может") and bot.get_meet(conn, anon)["organizer_name"] == "Диана"
 
 # booking: on, details asked; off again
 run(bot.back_or_edit(tap(f"e:{new}:book", 5, "Бота"), ctx))
