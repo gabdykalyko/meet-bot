@@ -49,8 +49,9 @@ logging.getLogger("httpx").setLevel(logging.WARNING)
 log = logging.getLogger(__name__)
 
 WEEKDAYS = ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"]
-WEEKDAY_WORDS = {  # prefixes people type
-    0: ("пн", "пон"), 1: ("вт", "вто"), 2: ("ср", "сре"), 3: ("чт", "чет"), 4: ("пт", "пят"), 5: ("сб", "суб"), 6: ("вс", "вос"),
+WEEKDAY_PATTERNS = {  # whole words only: "чтобы" or "среди" are not days
+    0: r"пн|понедельник\w*", 1: r"вт|вторник\w*", 2: r"ср|сред[аеуы]", 3: r"чт|четверг\w*",
+    4: r"пт|пятниц\w*", 5: r"сб|суббот\w*", 6: r"вс|воскресень\w*",
 }
 MONTHS = ["января", "февраля", "марта", "апреля", "мая", "июня", "июля", "августа", "сентября", "октября", "ноября", "декабря"]
 MONTH_PREFIXES = ["янв", "фев", "мар", "апр", "мая", "май", "июн", "июл", "авг", "сен", "окт", "ноя", "дек"]
@@ -63,7 +64,8 @@ CANT = "😢 Не могу на этой неделе"
 
 GROUP_HELP = (
     "📅 Я помогаю собраться.\n\n"
-    "/meet Шашлыки — создать встречу. В чате появится карточка: кто организатор, когда, где, есть ли бронь "
+    "Создать встречу: ответьте на сообщение про неё и отметьте меня (@{bot}), "
+    "или напишите /meet Шашлыки в сб 18:00. В чате появится карточка: кто организатор, когда, где, есть ли бронь "
     "и кто идёт. Каждый отмечается кнопками ✅ Иду / 🤔 Может / ❌ Не иду.\n\n"
     "Организатор заполняет время и место в личке со мной (кнопка «✏️ Изменить»), "
     "может запустить голосование за день. Накануне в 19:00 и за 2 часа до встречи я напомню тем, кто идёт.\n\n"
@@ -130,29 +132,38 @@ def upcoming_date(today: dt.date, month: int, day: int, year: int | None = None)
     return date
 
 
-def parse_when(text: str, today: dt.date) -> tuple[dt.date | None, dt.time | None] | None:
-    """Day and/or time from "пт 19:00", "завтра в 20", "20.12 19:30", "20 декабря"; None if not understood."""
+def weekday_of(word: str) -> int | None:
+    return next((d for d, pattern in WEEKDAY_PATTERNS.items() if re.fullmatch(pattern, word)), None)
+
+
+def parse_when(text: str, today: dt.date, strict: bool = True) -> tuple[dt.date | None, dt.time | None] | None:
+    """Day and/or time from "пт 19:00", "завтра в 20", "20.12 19:30", "20 декабря"; None if not understood.
+
+    strict: every word must be part of the day or time (what the organizer types into "Когда").
+    Not strict: pick them out of an ordinary message ("шашлыки в субботу в 18:00?"), ignoring the rest.
+    """
     words = re.findall(r"[a-zа-яё]+|\d{1,2}[:./]\d{1,2}(?:[./]\d{2,4})?|\d+", text.lower().replace("ё", "е"))
     date = time = None
     i = 0
     while i < len(words):
         w = words[i]
         nxt = words[i + 1] if i + 1 < len(words) else ""
+        understood = True
         if w in ("в", "во", "к", "на", "часов", "час", "ч", "вечера", "утра", "дня"):
             pass
-        elif w in ("сегодня",):
+        elif w == "сегодня":
             date = today
-        elif w in ("завтра",):
+        elif w == "завтра":
             date = today + dt.timedelta(days=1)
-        elif w in ("послезавтра",):
+        elif w == "послезавтра":
             date = today + dt.timedelta(days=2)
-        elif any(w.startswith(p) for ps in WEEKDAY_WORDS.values() for p in ps) and len(w) <= 11:
-            weekday = next(d for d, ps in WEEKDAY_WORDS.items() if any(w.startswith(p) for p in ps))
+        elif (weekday := weekday_of(w)) is not None:
             date = today + dt.timedelta(days=(weekday - today.weekday()) % 7)
         elif m := re.fullmatch(r"(\d{1,2}):(\d{2})", w):
-            if int(m[1]) > 23 or int(m[2]) > 59:
-                return None
-            time = dt.time(int(m[1]), int(m[2]))
+            if int(m[1]) <= 23 and int(m[2]) <= 59:
+                time = dt.time(int(m[1]), int(m[2]))
+            else:
+                understood = False
         elif m := re.fullmatch(r"(\d{1,2})([./])(\d{1,2})(?:[./](\d{2,4}))?", w):
             first, sep, second, year = int(m[1]), m[2], m[3], m[4]
             day_month = upcoming_date(today, int(second), first, int(year) if year else None)
@@ -161,13 +172,11 @@ def parse_when(text: str, today: dt.date) -> tuple[dt.date | None, dt.time | Non
             elif not year and sep == "." and len(second) == 2 and first <= 23 and int(second) <= 59:
                 time = dt.time(first, int(second))  # ...and "19.30" a time
             else:
-                return None
+                understood = False
         elif w.isdigit():
             month = next((n for p, n in MONTH_OF_PREFIX.items() if nxt.startswith(p)), None)
-            if month:
-                date = upcoming_date(today, month, int(w))
-                if not date:
-                    return None
+            if month and (day_month := upcoming_date(today, month, int(w))):
+                date = day_month
                 i += 1
             elif int(w) <= 23 and (i > 0 and words[i - 1] in ("в", "к", "на") or nxt in ("часов", "час", "ч", "вечера", "утра", "дня")):
                 h = int(w)
@@ -175,13 +184,29 @@ def parse_when(text: str, today: dt.date) -> tuple[dt.date | None, dt.time | Non
                     h += 12
                 time = dt.time(h, 0)
             else:
-                return None
+                understood = False
         else:
+            understood = False
+        if not understood and strict:
             return None
         i += 1
     if date is None and time is None:
         return None
+    if not strict and date and date < today:
+        date = None  # a past day in chat talk is not the plan
+        if time is None:
+            return None
     return date, time
+
+
+def meet_title(text: str) -> str:
+    """A card title from a chat message: its first line, without mentions, cut to fit."""
+    line = next((part for part in text.splitlines() if part.strip()), "")
+    line = re.sub(r"@\w+", "", line).strip(" ,.!?:;-—")
+    line = re.sub(r"\s+", " ", line)
+    if len(line) > 60:
+        line = line[:59].rsplit(" ", 1)[0] + "…"
+    return line[:1].upper() + line[1:] if line else ""
 
 
 def when_text(date: dt.date | None, time: dt.time | None, voting: bool) -> str:
@@ -511,7 +536,7 @@ async def can_edit(bot, meet: dict, user_id: int) -> bool:
 async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if is_group(update):
         if not context.args:
-            await update.effective_message.reply_text(GROUP_HELP)
+            await update.effective_message.reply_text(GROUP_HELP.format(bot=context.bot.username))
         return
     arg = context.args[0] if context.args else ""
     if arg.startswith("m") and arg[1:].isdigit():
@@ -521,27 +546,82 @@ async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await update.effective_message.reply_text(PRIVATE_HELP, reply_markup=add)
 
 
+async def post_meet(
+    context: ContextTypes.DEFAULT_TYPE,
+    chat_id: int,
+    title: str,
+    organizer: tuple[int, str],
+    when: tuple[dt.date | None, dt.time | None] | None = None,
+    reply_to: int | None = None,
+) -> int:
+    """Create a meetup, post its card (under the message it came from) and pin it."""
+    organizer_id, organizer_name = organizer
+    with db() as conn:
+        meet_id = create_meet(conn, chat_id, title, organizer_id, organizer_name)
+        if when:
+            set_when(conn, meet_id, *when)
+        if organizer_id > 0:  # the organizer is a real person: count them in
+            set_rsvp(conn, meet_id, organizer_id, organizer_name, GO)
+        meet = get_meet(conn, meet_id)
+        text = card_text(conn, meet)
+    message = await context.bot.send_message(
+        chat_id,
+        text,
+        parse_mode=ParseMode.HTML,
+        reply_markup=card_markup(meet, context.bot.username),
+        disable_web_page_preview=True,
+        reply_to_message_id=reply_to,
+    )
+    with db() as conn:
+        conn.execute("UPDATE meets SET message_id = ? WHERE id = ?", (message.message_id, meet_id))
+    with contextlib.suppress(TelegramError):
+        await context.bot.pin_chat_message(chat_id, message.message_id, disable_notification=True)
+    return meet_id
+
+
+def from_chat_talk(own: str, original: str | None, today: dt.date) -> tuple[str, tuple | None]:
+    """Title and day/time for a meetup started from chat: the replied message if any, else the text after the mention."""
+    title = meet_title(original or "") or meet_title(own)
+    when = parse_when(f"{original or ''} {own}", today, strict=False)
+    return title, when
+
+
+MENTION_HINT = (
+    "Чтобы создать встречу, ответьте на сообщение о ней и отметьте меня, "
+    "или напишите: @{bot} Шашлыки в сб 18:00"
+)
+
+
 async def meet_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not is_group(update):
         await update.effective_message.reply_text("Встречу создают в группе: напишите там /meet Шашлыки")
         return
-    chat = update.effective_chat
-    title = " ".join(context.args).strip() or "Встреча"
-    organizer_id, organizer_name = author(update)
-    with db() as conn:
-        meet_id = create_meet(conn, chat.id, title, organizer_id, organizer_name)
-        meet = get_meet(conn, meet_id)
-        text = card_text(conn, meet)
-    message = await context.bot.send_message(
-        chat.id, text, parse_mode=ParseMode.HTML, reply_markup=card_markup(meet, context.bot.username), disable_web_page_preview=True
+    message = update.effective_message
+    original = message.reply_to_message
+    source = (original.text or original.caption) if original else None
+    title, when = from_chat_talk(" ".join(context.args), source, dt.datetime.now(TZ).date())
+    await post_meet(
+        context, update.effective_chat.id, title or "Встреча", author(update), when, original.message_id if source else None
     )
-    with db() as conn:
-        conn.execute("UPDATE meets SET message_id = ? WHERE id = ?", (message.message_id, meet_id))
-        if organizer_id > 0:  # the organizer is a real person: count them in
-            set_rsvp(conn, meet_id, organizer_id, organizer_name, GO)
-    await refresh_card(context, meet_id)
-    with contextlib.suppress(TelegramError):
-        await context.bot.pin_chat_message(chat.id, message.message_id, disable_notification=True)
+
+
+async def on_mention(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """"@bot" in a reply to a message about a get-together (or followed by its name) starts a meetup."""
+    message = update.effective_message
+    text = message.text or message.caption or ""
+    mention_tag = f"@{context.bot.username}".lower()
+    if mention_tag not in text.lower():
+        return
+    original = message.reply_to_message
+    source = (original.text or original.caption) if original else None
+    own = re.sub(re.escape(mention_tag), "", text, flags=re.IGNORECASE)
+    log.info("mention: reply=%s, own_text=%s", original is not None, bool(own.strip()))
+    title, when = from_chat_talk(own, source, dt.datetime.now(TZ).date())
+    if not title:
+        await message.reply_text(MENTION_HINT.format(bot=context.bot.username))
+        return
+    reply_to = original.message_id if source else message.message_id
+    await post_meet(context, update.effective_chat.id, title, author(update), when, reply_to)
 
 
 async def meets_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -788,7 +868,7 @@ async def membership(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         return
     gone = (ChatMemberStatus.LEFT, ChatMemberStatus.BANNED)
     if change.old_chat_member.status in gone and change.new_chat_member.status not in gone:
-        await context.bot.send_message(change.chat.id, GROUP_HELP)
+        await context.bot.send_message(change.chat.id, GROUP_HELP.format(bot=context.bot.username))
 
 
 async def migrate_chat(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -838,6 +918,11 @@ def main() -> None:
     app.add_handler(CallbackQueryHandler(rsvp_button, pattern=r"^r:\d+:\w+$"))
     app.add_handler(CallbackQueryHandler(back_or_edit, pattern=r"^e:\d+:[\w?]+$"))
     app.add_handler(PollAnswerHandler(poll_answer))
+    app.add_handler(
+        MessageHandler(
+            filters.ChatType.GROUPS & ~filters.COMMAND & (filters.Entity("mention") | filters.CaptionEntity("mention")), on_mention
+        )
+    )
     app.add_handler(ChatMemberHandler(membership, ChatMemberHandler.MY_CHAT_MEMBER))
     app.add_handler(MessageHandler(filters.StatusUpdate.MIGRATE, migrate_chat))
     app.add_handler(MessageHandler(filters.ChatType.PRIVATE & (filters.TEXT | filters.LOCATION) & ~filters.COMMAND, private_text))

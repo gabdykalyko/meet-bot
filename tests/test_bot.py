@@ -42,6 +42,25 @@ for text, want in cases.items():
 for bad in ["", "когда-нибудь", "32.12", "25:00", "20", "шашлыки", "31 февраля"]:
     assert bot.parse_when(bad, today) is None, bad
 
+# picked out of chat talk, ignoring other words; words that only look like days don't count
+lenient = {
+    "Го на шашлыки в субботу в 18:00?": (D(2026, 12, 19), T(18, 0)),
+    "может завтра в кино": (D(2026, 12, 15), None),
+    "чтобы среди недели собраться в 7 вечера": (None, T(19, 0)),
+    "давно не виделись 10.12, надо повторить": None,  # a past day is not a plan
+    "давайте соберёмся": None,
+    "у меня 5 билетов": None,
+}
+for text, want in lenient.items():
+    assert bot.parse_when(text, today, strict=False) == want, (text, bot.parse_when(text, today, strict=False))
+assert bot.parse_when("Го на шашлыки в субботу", today) is None  # strict: "шашлыки" isn't a day
+
+assert bot.meet_title("го на шашлыки в субботу?\nвторая строка") == "Го на шашлыки в субботу"
+assert bot.meet_title("  @hokage_meet_bot   боулинг  ") == "Боулинг"
+assert bot.meet_title("") == "" and bot.meet_title("@hokage_meet_bot") == ""
+long = bot.meet_title("а " * 50)
+assert len(long) <= 60 and long.endswith("…")
+
 # --- words
 assert bot.human_date(D(2026, 12, 18)) == "Пт, 18 декабря"
 assert bot.when_text(None, None, False) == "пока не назначено" and bot.when_text(None, None, True) == "🗳 голосуем за день"
@@ -138,10 +157,11 @@ class FakeBot:
     username = "hokage_meet_bot"
 
     def __init__(self):
-        self.sent, self.edits, self.admins = [], [], set()
+        self.sent, self.edits, self.admins, self.replied_to = [], [], set(), []
 
     async def send_message(self, chat_id, text, **kw):
         self.sent.append((chat_id, text))
+        self.replied_to.append(kw.get("reply_to_message_id"))
         return NS(message_id=100 + len(self.sent))
 
     async def edit_message_text(self, text, chat_id, message_id, **kw):
@@ -164,13 +184,16 @@ def run(coro):
     return asyncio.run(coro)
 
 
-def group_update(user_id, name, sender_chat=None):
+def group_update(user_id, name, sender_chat=None, text=None, reply_to=None):
     replies = []
 
     async def reply_text(text, **kw):
         replies.append(text)
 
-    message = NS(sender_chat=sender_chat, from_user=NS(id=user_id, full_name=name), reply_text=reply_text)
+    message = NS(
+        sender_chat=sender_chat, from_user=NS(id=user_id, full_name=name), reply_text=reply_text, text=text, caption=None,
+        reply_to_message=reply_to, message_id=900,
+    )
     chat = NS(id=CHAT, type="supergroup")
     return NS(effective_message=message, effective_chat=chat, effective_user=message.from_user), replies
 
@@ -182,7 +205,7 @@ new = conn.execute("SELECT max(id) FROM meets").fetchone()[0]
 meet = bot.get_meet(conn, new)
 assert meet["title"] == "Боулинг" and meet["organizer_name"] == "Бота" and meet["message_id"] == 100 + len(fake_bot.sent)
 assert bot.rsvps(conn, new)[bot.GO] == [(5, "Бота")]  # the organizer is counted in
-assert "Идут (1): Бота" in fake_bot.edits[-1][2]
+assert "Идут (1): Бота" in fake_bot.sent[-1][1]
 
 # an anonymous admin creates one: the group is the organizer and isn't counted as coming
 u, _ = group_update(1087968824, "Group", sender_chat=NS(id=CHAT, title="Герои БК"))
@@ -238,5 +261,33 @@ assert bot.get_meet(conn, new)["status"] == "cancelled"
 assert fake_bot.edits[-1][2].startswith("🚫 Отменена: ") and fake_bot.edits[-1][3] is None
 run(bot.rsvp_button(tap(f"r:{new}:go", 7, "Ами"), ctx))
 assert answers[-1] == "Эта встреча уже закрыта."
+
+# --- "@bot" in a reply to a message about a get-together
+newest = lambda: bot.get_meet(conn, conn.execute("SELECT max(id) FROM meets").fetchone()[0])  # noqa: E731
+idea = NS(text="Го на шашлыки в субботу в 18:00?", caption=None, message_id=777)
+u, replies = group_update(5, "Бота", text="@Hokage_Meet_Bot", reply_to=idea)
+run(bot.on_mention(u, ctx))
+meet = newest()
+assert meet["title"] == "Го на шашлыки в субботу в 18:00" and meet["date"].weekday() == 5  # handlers use the real today
+assert meet["time"] == T(18, 0) and meet["organizer_name"] == "Бота" and fake_bot.replied_to[-1] == 777
+# no reply: the text after the mention is the meetup
+u, replies = group_update(5, "Бота", text="@hokage_meet_bot Боулинг завтра в 20:00")
+run(bot.on_mention(u, ctx))
+meet = newest()
+assert meet["title"] == "Боулинг завтра в 20:00" and meet["time"] == T(20, 0) and fake_bot.replied_to[-1] == 900
+# just a mention, nothing to go on: a hint, no meetup
+before = newest()["id"]
+u, replies = group_update(5, "Бота", text="@hokage_meet_bot")
+run(bot.on_mention(u, ctx))
+assert newest()["id"] == before and "ответьте на сообщение" in replies[0]
+# someone else's mention is ignored
+u, replies = group_update(5, "Бота", text="@diana_k63 ты идёшь?")
+run(bot.on_mention(u, ctx))
+assert newest()["id"] == before and replies == []
+# /meet as a reply works the same way
+u, _ = group_update(5, "Бота", text="/meet", reply_to=NS(text="кино в пятницу?", caption=None, message_id=555))
+run(bot.meet_cmd(u, NS(bot=fake_bot, args=[])))
+assert newest()["title"] == "Кино в пятницу" and newest()["date"].weekday() == 4
+assert fake_bot.replied_to[-1] == 555
 
 print("ok")
