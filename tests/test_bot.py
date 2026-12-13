@@ -1,0 +1,242 @@
+"""Plain-assert tests: .venv/bin/python tests/test_bot.py"""
+
+import asyncio
+import datetime as dt
+import os
+import sys
+import tempfile
+from types import SimpleNamespace as NS
+
+os.environ["DB_PATH"] = os.path.join(tempfile.mkdtemp(), "test.db")
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+import bot  # noqa: E402
+
+TZ = bot.TZ
+CHAT = -1003967920182
+today = dt.date(2026, 12, 14)  # Monday
+D = dt.date
+T = dt.time
+
+# --- parsing when
+cases = {
+    "пт 19:00": (D(2026, 12, 18), T(19, 0)),
+    "Пятница в 19:30": (D(2026, 12, 18), T(19, 30)),
+    "завтра 20:00": (D(2026, 12, 15), T(20, 0)),
+    "завтра в 8 вечера": (D(2026, 12, 15), T(20, 0)),
+    "сегодня в 21": (today, T(21, 0)),
+    "20.12 19:30": (D(2026, 12, 20), T(19, 30)),
+    "20.12": (D(2026, 12, 20), None),
+    "20/12": (D(2026, 12, 20), None),
+    "5.1": (D(2027, 1, 5), None),  # January is next year
+    "20.12.2026 18:00": (D(2026, 12, 20), T(18, 0)),
+    "19.30": (None, T(19, 30)),
+    "19:00": (None, T(19, 0)),
+    "20 декабря": (D(2026, 12, 20), None),
+    "3 января в 18:00": (D(2027, 1, 3), T(18, 0)),
+    "в субботу к 15:00": (D(2026, 12, 19), T(15, 0)),
+    "пн": (today, None),
+    "  ВС  ": (D(2026, 12, 20), None),
+}
+for text, want in cases.items():
+    assert bot.parse_when(text, today) == want, (text, bot.parse_when(text, today))
+for bad in ["", "когда-нибудь", "32.12", "25:00", "20", "шашлыки", "31 февраля"]:
+    assert bot.parse_when(bad, today) is None, bad
+
+# --- words
+assert bot.human_date(D(2026, 12, 18)) == "Пт, 18 декабря"
+assert bot.when_text(None, None, False) == "пока не назначено" and bot.when_text(None, None, True) == "🗳 голосуем за день"
+assert bot.when_text(D(2026, 12, 18), T(19, 0), True) == "Пт, 18 декабря, 19:00"
+assert bot.place_html(None) == "пока не выбрано" and bot.place_html("Del Papa <3>") == "Del Papa &lt;3&gt;"
+assert bot.place_html("Del Papa https://2gis.kz/x") == '<a href="https://2gis.kz/x">Del Papa</a>'
+assert bot.place_html("https://2gis.kz/x") == '<a href="https://2gis.kz/x">на карте</a>'
+
+# --- a meetup's life
+conn = bot.connect()
+conn.isolation_level = None
+mid = bot.create_meet(conn, CHAT, "Шашлыки", 1, "Олег")
+meet = bot.get_meet(conn, mid)
+card = bot.card_text(conn, meet)
+assert "📅 <b>Шашлыки</b>" in card and "Организатор: Олег" in card and "Когда: пока не назначено" in card
+assert "Где: пока не выбрано" in card and "Бронь: пока нет" in card and "Идут (0): пока никто" in card
+
+assert bot.set_rsvp(conn, mid, 1, "Олег", bot.GO) == bot.GO
+assert bot.set_rsvp(conn, mid, 2, "Дима", bot.MAYBE) == bot.MAYBE
+assert bot.set_rsvp(conn, mid, 3, "Ами", bot.NO) == bot.NO
+assert bot.set_rsvp(conn, mid, 2, "Дима", bot.GO) == bot.GO  # changed his mind
+assert bot.set_rsvp(conn, mid, 3, "Ами", bot.NO) is None  # tapped again: taken back
+card = bot.card_text(conn, bot.get_meet(conn, mid))
+assert "Идут (2): Олег, Дима" in card and "Может" not in card and "Не идут" not in card
+
+assert bot.apply_edit(conn, mid, "when", "непонятно", today).startswith("Не понял")
+assert "уже прошёл" in bot.apply_edit(conn, mid, "when", "10.12", today)
+assert bot.apply_edit(conn, mid, "when", "19:00", today) is None  # time first, day later
+assert bot.get_meet(conn, mid)["time"] == T(19, 0) and bot.get_meet(conn, mid)["date"] is None
+assert bot.apply_edit(conn, mid, "when", "пт", today) is None
+meet = bot.get_meet(conn, mid)
+assert meet["date"] == D(2026, 12, 18) and meet["time"] == T(19, 0)
+assert bot.apply_edit(conn, mid, "place", "Del Papa https://2gis.kz/x", today) is None
+assert bot.apply_edit(conn, mid, "title", "  ", today) and bot.apply_edit(conn, mid, "title", "Шашлыки у Олега", today) is None
+assert bot.apply_edit(conn, mid, "booking", "столик на 8", today) is None
+card = bot.card_text(conn, bot.get_meet(conn, mid))
+assert "<b>Шашлыки у Олега</b>" in card and "Когда: Пт, 18 декабря, 19:00" in card and '<a href="https://2gis.kz/x">Del Papa</a>' in card
+assert "Бронь: ✅ есть — столик на 8" in card
+
+# edit menu
+text, markup = bot.edit_menu(bot.get_meet(conn, mid))
+labels = [b.text for row in markup.inline_keyboard for b in row]
+assert "📌 Снять бронь" in labels and "🗳 Голосование за день" in labels and "Шашлыки у Олега" in text
+markup = bot.card_markup(bot.get_meet(conn, mid), "hokage_meet_bot")
+assert [b.callback_data for b in markup.inline_keyboard[0]] == [f"r:{mid}:go", f"r:{mid}:maybe", f"r:{mid}:no"]
+assert markup.inline_keyboard[1][0].url == f"https://t.me/hokage_meet_bot?start=m{mid}"
+
+# --- reminders: the evening before at 19:00, then two hours before; each once
+conn.execute("UPDATE meets SET booked = 0 WHERE id = ?", (mid,))
+assert bot.due_reminders(conn, dt.datetime(2026, 12, 17, 18, 59, tzinfo=TZ)) == []
+(rem,) = bot.due_reminders(conn, dt.datetime(2026, 12, 17, 19, 0, tzinfo=TZ))
+assert rem[1] == "day" and "⏰ Завтра «Шашлыки у Олега» в 19:00!" in rem[2] and "tg://user?id=1" in rem[2] and "Бронь пока не отмечена" in rem[2]
+bot.mark_reminded(conn, mid, "day", dt.datetime(2026, 12, 17, 19, 0, tzinfo=TZ))
+assert bot.due_reminders(conn, dt.datetime(2026, 12, 17, 19, 1, tzinfo=TZ)) == []
+assert bot.due_reminders(conn, dt.datetime(2026, 12, 18, 16, 59, tzinfo=TZ)) == []
+(rem,) = bot.due_reminders(conn, dt.datetime(2026, 12, 18, 17, 0, tzinfo=TZ))
+assert rem[1] == "soon" and "Через 2 ч." in rem[2]
+bot.mark_reminded(conn, mid, "soon", dt.datetime(2026, 12, 18, 17, 0, tzinfo=TZ))
+assert bot.due_reminders(conn, dt.datetime(2026, 12, 18, 18, 0, tzinfo=TZ)) == []
+# moving the meetup resets reminders
+bot.set_when(conn, mid, D(2026, 12, 19), None)
+assert bot.get_meet(conn, mid)["reminded_day"] is None
+assert len(bot.due_reminders(conn, dt.datetime(2026, 12, 18, 19, 0, tzinfo=TZ))) == 1
+
+# --- finished and listed
+assert bot.finished_meets(conn, D(2026, 12, 19)) == [] and bot.finished_meets(conn, D(2026, 12, 20)) == [mid]
+other = bot.create_meet(conn, CHAT, "Кино", -CHAT, "Герои БК")
+listing = bot.upcoming_text(conn, CHAT)
+assert listing.index("Шашлыки") < listing.index("Кино") and "идут: 2" in listing and "t.me/c/3967920182/" not in listing
+conn.execute("UPDATE meets SET message_id = 42 WHERE id = ?", (mid,))
+assert 'href="https://t.me/c/3967920182/42"' in bot.upcoming_text(conn, CHAT)
+assert "Встреч пока нет" in bot.upcoming_text(conn, -1)
+
+# --- vote for a day
+conn.execute(
+    "UPDATE meets SET poll_id = 'p', poll_dates = ? WHERE id = ?", (",".join(d.isoformat() for d in bot.vote_dates(today)), other)
+)
+meet = bot.get_meet(conn, other)
+assert "голосуем за день" in bot.card_text(conn, meet)
+assert bot.best_day(conn, meet) is None
+bot.record_vote(conn, "p", 1, "Олег", [0, 4])
+bot.record_vote(conn, "p", 2, "Дима", [4, 5])
+bot.record_vote(conn, "p", 3, "Ами", [7])  # can't make it
+assert bot.best_day(conn, meet) == (D(2026, 12, 19), 2)
+bot.record_vote(conn, "p", 2, "Дима", [])  # retracted: tie, earliest wins
+assert bot.best_day(conn, meet) == (D(2026, 12, 15), 1)
+text, markup = bot.edit_menu(meet)
+assert "🏁 Выбрать день по голосованию" in [b.text for row in markup.inline_keyboard for b in row]
+
+# --- handlers with a fake Telegram
+
+
+class FakeBot:
+    username = "hokage_meet_bot"
+
+    def __init__(self):
+        self.sent, self.edits, self.admins = [], [], set()
+
+    async def send_message(self, chat_id, text, **kw):
+        self.sent.append((chat_id, text))
+        return NS(message_id=100 + len(self.sent))
+
+    async def edit_message_text(self, text, chat_id, message_id, **kw):
+        self.edits.append((chat_id, message_id, text, kw.get("reply_markup")))
+
+    async def pin_chat_message(self, *a, **kw):
+        pass
+
+    async def unpin_chat_message(self, *a, **kw):
+        pass
+
+    async def get_chat_member(self, chat_id, user_id):
+        return NS(status="administrator" if user_id in self.admins else "member")
+
+
+fake_bot = FakeBot()
+
+
+def run(coro):
+    return asyncio.run(coro)
+
+
+def group_update(user_id, name, sender_chat=None):
+    replies = []
+
+    async def reply_text(text, **kw):
+        replies.append(text)
+
+    message = NS(sender_chat=sender_chat, from_user=NS(id=user_id, full_name=name), reply_text=reply_text)
+    chat = NS(id=CHAT, type="supergroup")
+    return NS(effective_message=message, effective_chat=chat, effective_user=message.from_user), replies
+
+
+ctx = NS(bot=fake_bot, args=["Боулинг"])
+u, _ = group_update(5, "Бота")
+run(bot.meet_cmd(u, ctx))
+new = conn.execute("SELECT max(id) FROM meets").fetchone()[0]
+meet = bot.get_meet(conn, new)
+assert meet["title"] == "Боулинг" and meet["organizer_name"] == "Бота" and meet["message_id"] == 100 + len(fake_bot.sent)
+assert bot.rsvps(conn, new)[bot.GO] == [(5, "Бота")]  # the organizer is counted in
+assert "Идут (1): Бота" in fake_bot.edits[-1][2]
+
+# an anonymous admin creates one: the group is the organizer and isn't counted as coming
+u, _ = group_update(1087968824, "Group", sender_chat=NS(id=CHAT, title="Герои БК"))
+run(bot.meet_cmd(u, NS(bot=fake_bot, args=[])))
+anon = conn.execute("SELECT max(id) FROM meets").fetchone()[0]
+assert bot.get_meet(conn, anon)["organizer_name"] == "Герои БК" and bot.rsvps(conn, anon)[bot.GO] == []
+assert bot.get_meet(conn, anon)["title"] == "Встреча"
+
+# rsvp buttons
+answers = []
+
+
+def tap(data, user_id, name):
+    async def answer(text=None, **kw):
+        answers.append(text)
+
+    async def edit_message_text(text, **kw):
+        answers.append(("edit", text))
+
+    query = NS(data=data, from_user=NS(id=user_id, full_name=name), answer=answer, edit_message_text=edit_message_text)
+    return NS(callback_query=query, effective_user=query.from_user)
+
+
+run(bot.rsvp_button(tap(f"r:{new}:maybe", 6, "Диана"), ctx))
+assert answers[-1] == "Отметил: 🤔 Может" and "Может (1): Диана" in fake_bot.edits[-1][2]
+run(bot.rsvp_button(tap(f"r:{new}:maybe", 6, "Диана"), ctx))
+assert answers[-1] == "Убрал отметку"
+
+# only the organizer or an admin can edit; anyone else is told why
+run(bot.back_or_edit(tap(f"e:{new}:title", 6, "Диана"), ctx))
+assert answers[-1].startswith("Менять встречу может")
+run(bot.back_or_edit(tap(f"e:{new}:title", 5, "Бота"), ctx))
+assert answers[-1][0] == "edit" and "Как назовём" in answers[-1][1]
+assert conn.execute("SELECT meet_id, field FROM editing WHERE user_id = 5").fetchone() == (new, "title")
+fake_bot.admins.add(6)
+run(bot.back_or_edit(tap(f"e:{anon}:me", 6, "Диана"), ctx))  # an admin takes over the anonymous meetup
+assert bot.get_meet(conn, anon)["organizer_name"] == "Диана"
+
+# booking: on, details asked; off again
+run(bot.back_or_edit(tap(f"e:{new}:book", 5, "Бота"), ctx))
+assert bot.get_meet(conn, new)["booked"] == 1 and conn.execute("SELECT field FROM editing WHERE user_id = 5").fetchone() == ("booking",)
+assert "Бронь: ✅ есть" in fake_bot.edits[-1][2]
+run(bot.back_or_edit(tap(f"e:{new}:back", 5, "Бота"), ctx))
+assert conn.execute("SELECT 1 FROM editing WHERE user_id = 5").fetchone() is None
+run(bot.back_or_edit(tap(f"e:{new}:book", 5, "Бота"), ctx))
+assert bot.get_meet(conn, new)["booked"] == 0
+
+# cancel asks first, then closes the card
+run(bot.back_or_edit(tap(f"e:{new}:cancel?", 5, "Бота"), ctx))
+assert bot.get_meet(conn, new)["status"] == "active" and "Отменить встречу" in answers[-1][1]
+run(bot.back_or_edit(tap(f"e:{new}:cancel", 5, "Бота"), ctx))
+assert bot.get_meet(conn, new)["status"] == "cancelled"
+assert fake_bot.edits[-1][2].startswith("🚫 Отменена: ") and fake_bot.edits[-1][3] is None
+run(bot.rsvp_button(tap(f"r:{new}:go", 7, "Ами"), ctx))
+assert answers[-1] == "Эта встреча уже закрыта."
+
+print("ok")
