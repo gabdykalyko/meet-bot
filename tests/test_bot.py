@@ -191,7 +191,7 @@ def group_update(user_id, name, sender_chat=None, text=None, reply_to=None):
         replies.append(text)
 
     message = NS(
-        sender_chat=sender_chat, from_user=NS(id=user_id, full_name=name), reply_text=reply_text, text=text, caption=None,
+        sender_chat=sender_chat, from_user=NS(id=user_id, full_name=name, is_bot=False), reply_text=reply_text, text=text, caption=None,
         reply_to_message=reply_to, message_id=900,
     )
     chat = NS(id=CHAT, type="supergroup")
@@ -264,12 +264,14 @@ assert answers[-1] == "Эта встреча уже закрыта."
 
 # --- "@bot" in a reply to a message about a get-together
 newest = lambda: bot.get_meet(conn, conn.execute("SELECT max(id) FROM meets").fetchone()[0])  # noqa: E731
-idea = NS(text="Го на шашлыки в субботу в 18:00?", caption=None, message_id=777)
+idea = NS(text="Го на шашлыки в субботу в 18:00?", caption=None, message_id=777, sender_chat=None, from_user=NS(id=2, full_name="Дима", is_bot=False))
 u, replies = group_update(5, "Бота", text="@Hokage_Meet_Bot", reply_to=idea)
 run(bot.on_mention(u, ctx))
 meet = newest()
 assert meet["title"] == "Го на шашлыки в субботу в 18:00" and meet["date"].weekday() == 5  # handlers use the real today
-assert meet["time"] == T(18, 0) and meet["organizer_name"] == "Бота" and fake_bot.replied_to[-1] == 777
+assert meet["time"] == T(18, 0) and fake_bot.replied_to[-1] == 777
+# the one who suggested it organizes and is counted in; the one who tagged the bot isn't signed up for them
+assert meet["organizer_name"] == "Дима" and meet["organizer_id"] == 2 and bot.rsvps(conn, meet["id"])[bot.GO] == [(2, "Дима")]
 # no reply: the text after the mention is the meetup
 u, replies = group_update(5, "Бота", text="@hokage_meet_bot Боулинг завтра в 20:00")
 run(bot.on_mention(u, ctx))
@@ -285,9 +287,17 @@ u, replies = group_update(5, "Бота", text="@diana_k63 ты идёшь?")
 run(bot.on_mention(u, ctx))
 assert newest()["id"] == before and replies == []
 # /meet as a reply works the same way
-u, _ = group_update(5, "Бота", text="/meet", reply_to=NS(text="кино в пятницу?", caption=None, message_id=555))
+u, _ = group_update(5, "Бота", text="/meet", reply_to=NS(text="кино в пятницу?", caption=None, message_id=555, sender_chat=None, from_user=NS(id=3, full_name="Ами", is_bot=False)))
 run(bot.meet_cmd(u, NS(bot=fake_bot, args=[])))
 assert newest()["title"] == "Кино в пятницу" and newest()["date"].weekday() == 4
-assert fake_bot.replied_to[-1] == 555
+assert fake_bot.replied_to[-1] == 555 and newest()["organizer_name"] == "Ами"
+# a reply to a bot's message: the one who asked organizes
+u, _ = group_update(5, "Бота", text="@hokage_meet_bot", reply_to=NS(text="Напоминание: кино", caption=None, message_id=556, sender_chat=None, from_user=NS(id=99, full_name="SomeBot", is_bot=True)))
+run(bot.on_mention(u, ctx))
+assert newest()["organizer_name"] == "Бота"
+# an anonymous admin's suggestion: the group organizes, nobody is signed up
+u, _ = group_update(5, "Бота", text="@hokage_meet_bot", reply_to=NS(text="Каток в вс", caption=None, message_id=557, sender_chat=NS(id=CHAT, title="Герои БК"), from_user=NS(id=1087968824, full_name="Group", is_bot=True)))
+run(bot.on_mention(u, ctx))
+assert newest()["organizer_name"] == "Герои БК" and bot.rsvps(conn, newest()["id"])[bot.GO] == []
 
 print("ok")

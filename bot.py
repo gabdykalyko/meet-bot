@@ -491,12 +491,23 @@ def is_group(update: Update) -> bool:
     return update.effective_chat.type in (ChatType.GROUP, ChatType.SUPERGROUP)
 
 
-def author(update: Update) -> tuple[int, str]:
-    """Who sent the message; the group's anonymous admins are the group itself."""
-    message = update.effective_message
+def sender_of(message) -> tuple[int, str] | None:
+    """Who wrote a message; the group's anonymous admins are the group itself; bots are nobody."""
     if message.sender_chat:
         return message.sender_chat.id, message.sender_chat.title or "Админ группы"
-    return message.from_user.id, message.from_user.full_name
+    if message.from_user and not message.from_user.is_bot:
+        return message.from_user.id, message.from_user.full_name
+    return None
+
+
+def author(update: Update) -> tuple[int, str]:
+    return sender_of(update.effective_message) or (update.effective_user.id, update.effective_user.full_name)
+
+
+def initiator(update: Update) -> tuple[int, str]:
+    """The organizer of a meetup started from chat: whoever wrote the replied message, else whoever asked."""
+    original = update.effective_message.reply_to_message
+    return (sender_of(original) if original else None) or author(update)
 
 
 async def refresh_card(context: ContextTypes.DEFAULT_TYPE, meet_id: int) -> None:
@@ -601,7 +612,7 @@ async def meet_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     source = (original.text or original.caption) if original else None
     title, when = from_chat_talk(" ".join(context.args), source, dt.datetime.now(TZ).date())
     await post_meet(
-        context, update.effective_chat.id, title or "Встреча", author(update), when, original.message_id if source else None
+        context, update.effective_chat.id, title or "Встреча", initiator(update), when, original.message_id if source else None
     )
 
 
@@ -621,7 +632,7 @@ async def on_mention(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         await message.reply_text(MENTION_HINT.format(bot=context.bot.username))
         return
     reply_to = original.message_id if source else message.message_id
-    await post_meet(context, update.effective_chat.id, title, author(update), when, reply_to)
+    await post_meet(context, update.effective_chat.id, title, initiator(update), when, reply_to)
 
 
 async def meets_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
