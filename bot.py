@@ -14,12 +14,14 @@ import re
 import sqlite3
 from zoneinfo import ZoneInfo
 
+import sentry_sdk
 from telegram import (
     BotCommand,
     BotCommandScopeAllGroupChats,
     BotCommandScopeAllPrivateChats,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
+    LinkPreviewOptions,
     Update,
 )
 from telegram.constants import ChatMemberStatus, ChatType, ParseMode
@@ -44,16 +46,36 @@ MAX_TITLE = 80
 MAX_PLACE = 300
 MAX_NOTE = 200
 
+NO_PREVIEW = LinkPreviewOptions(is_disabled=True)
+
 logging.basicConfig(format="%(asctime)s %(levelname)s %(message)s", level=logging.INFO)
 logging.getLogger("httpx").setLevel(logging.WARNING)
 log = logging.getLogger(__name__)
 
 WEEKDAYS = ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"]
 WEEKDAY_PATTERNS = {  # whole words only: "чтобы" or "среди" are not days
-    0: r"пн|понедельник\w*", 1: r"вт|вторник\w*", 2: r"ср|сред[аеуы]", 3: r"чт|четверг\w*",
-    4: r"пт|пятниц\w*", 5: r"сб|суббот\w*", 6: r"вс|воскресень\w*",
+    0: r"пн|понедельник\w*",
+    1: r"вт|вторник\w*",
+    2: r"ср|сред[аеуы]",
+    3: r"чт|четверг\w*",
+    4: r"пт|пятниц\w*",
+    5: r"сб|суббот\w*",
+    6: r"вс|воскресень\w*",
 }
-MONTHS = ["января", "февраля", "марта", "апреля", "мая", "июня", "июля", "августа", "сентября", "октября", "ноября", "декабря"]
+MONTHS = [
+    "января",
+    "февраля",
+    "марта",
+    "апреля",
+    "мая",
+    "июня",
+    "июля",
+    "августа",
+    "сентября",
+    "октября",
+    "ноября",
+    "декабря",
+]
 MONTH_PREFIXES = ["янв", "фев", "мар", "апр", "мая", "май", "июн", "июл", "авг", "сен", "окт", "ноя", "дек"]
 MONTH_OF_PREFIX = {p: (i if i < 5 else i - 1) + 1 for i, p in enumerate(MONTH_PREFIXES)}
 MONTH_OF_PREFIX["мая"] = MONTH_OF_PREFIX["май"] = 5
@@ -178,7 +200,9 @@ def parse_when(text: str, today: dt.date, strict: bool = True) -> tuple[dt.date 
             if month and (day_month := upcoming_date(today, month, int(w))):
                 date = day_month
                 i += 1
-            elif int(w) <= 23 and (i > 0 and words[i - 1] in ("в", "к", "на") or nxt in ("часов", "час", "ч", "вечера", "утра", "дня")):
+            elif int(w) <= 23 and (
+                i > 0 and words[i - 1] in ("в", "к", "на") or nxt in ("часов", "час", "ч", "вечера", "утра", "дня")
+            ):
                 h = int(w)
                 if nxt == "вечера" and h < 12:
                     h += 12
@@ -379,10 +403,15 @@ def card_markup(meet: dict, bot_username: str) -> InlineKeyboardMarkup | None:
 def edit_menu(meet: dict) -> tuple[str, InlineKeyboardMarkup]:
     mid = meet["id"]
     rows = [
-        [InlineKeyboardButton("✏️ Название", callback_data=f"e:{mid}:title"), InlineKeyboardButton("🕖 Когда", callback_data=f"e:{mid}:when")],
+        [
+            InlineKeyboardButton("✏️ Название", callback_data=f"e:{mid}:title"),
+            InlineKeyboardButton("🕖 Когда", callback_data=f"e:{mid}:when"),
+        ],
         [
             InlineKeyboardButton("📍 Место", callback_data=f"e:{mid}:place"),
-            InlineKeyboardButton("📌 Снять бронь" if meet["booked"] else "📌 Забронировали", callback_data=f"e:{mid}:book"),
+            InlineKeyboardButton(
+                "📌 Снять бронь" if meet["booked"] else "📌 Забронировали", callback_data=f"e:{mid}:book"
+            ),
         ],
     ]
     if meet["poll_id"]:
@@ -405,7 +434,13 @@ def organizer_menu(conn: sqlite3.Connection, meet: dict, editor_id: int) -> tupl
     for status in (GO, MAYBE, NO):
         for user_id, name in people[status]:
             if user_id != meet["organizer_id"]:
-                rows.append([InlineKeyboardButton(f"{RSVP_LABELS[status].split()[0]} {name}", callback_data=f"o:{mid}:{user_id}")])
+                rows.append(
+                    [
+                        InlineKeyboardButton(
+                            f"{RSVP_LABELS[status].split()[0]} {name}", callback_data=f"o:{mid}:{user_id}"
+                        )
+                    ]
+                )
     if editor_id != meet["organizer_id"]:
         rows.append([InlineKeyboardButton("🙋 Я", callback_data=f"o:{mid}:{editor_id}")])
     rows.append([InlineKeyboardButton("↩️ Назад", callback_data=f"e:{mid}:back")])
@@ -467,7 +502,11 @@ def due_reminders(conn: sqlite3.Connection, now: dt.datetime) -> list[tuple[int,
         tags = ", ".join(mention(u, n) for u, n in who)
         title = f"«{esc(meet['title'])}»"
         place = f"\n📍 {place_html(meet['place'])}" if meet["place"] else ""
-        if meet["date"] == now.date() + dt.timedelta(days=1) and now.time() >= REMIND_DAY_BEFORE_AT and not meet["reminded_day"]:
+        if (
+            meet["date"] == now.date() + dt.timedelta(days=1)
+            and now.time() >= REMIND_DAY_BEFORE_AT
+            and not meet["reminded_day"]
+        ):
             text = f"⏰ Завтра {title}" + (f" в {meet['time']:%H:%M}" if meet["time"] else "") + "!" + place
             if tags:
                 text += f"\n\nЖдём: {tags}"
@@ -477,7 +516,10 @@ def due_reminders(conn: sqlite3.Connection, now: dt.datetime) -> list[tuple[int,
         if meet["time"]:
             start = dt.datetime.combine(meet["date"], meet["time"], TZ)
             if start - REMIND_SOON <= now < start and not meet["reminded_soon"]:
-                text = f"🏃 Через {max(1, round((start - now).total_seconds() / 3600))} ч. {title} в {meet['time']:%H:%M}!" + place
+                text = (
+                    f"🏃 Через {max(1, round((start - now).total_seconds() / 3600))} ч. {title} в {meet['time']:%H:%M}!"
+                    + place
+                )
                 if tags:
                     text += f"\n\n{tags}"
                 out.append((meet_id, "soon", text))
@@ -493,7 +535,9 @@ def finished_meets(conn: sqlite3.Connection, today: dt.date) -> list[int]:
     """Active meetups whose day has passed: their cards are closed."""
     return [
         row[0]
-        for row in conn.execute("SELECT id FROM meets WHERE status = 'active' AND date IS NOT NULL AND date < ?", (today.isoformat(),))
+        for row in conn.execute(
+            "SELECT id FROM meets WHERE status = 'active' AND date IS NOT NULL AND date < ?", (today.isoformat(),)
+        )
     ]
 
 
@@ -553,7 +597,7 @@ async def refresh_card(context: ContextTypes.DEFAULT_TYPE, meet_id: int) -> None
             meet["message_id"],
             parse_mode=ParseMode.HTML,
             reply_markup=card_markup(meet, context.bot.username),
-            disable_web_page_preview=True,
+            link_preview_options=NO_PREVIEW,
         )
     except BadRequest as e:
         if "not modified" not in str(e):
@@ -583,7 +627,9 @@ async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if arg.startswith("m") and arg[1:].isdigit():
         await open_editor(update, context, int(arg[1:]))
         return
-    add = InlineKeyboardMarkup([[InlineKeyboardButton("➕ Добавить в группу", url=f"https://t.me/{context.bot.username}?startgroup=add")]])
+    add = InlineKeyboardMarkup(
+        [[InlineKeyboardButton("➕ Добавить в группу", url=f"https://t.me/{context.bot.username}?startgroup=add")]]
+    )
     await update.effective_message.reply_text(PRIVATE_HELP, reply_markup=add)
 
 
@@ -610,7 +656,7 @@ async def post_meet(
         text,
         parse_mode=ParseMode.HTML,
         reply_markup=card_markup(meet, context.bot.username),
-        disable_web_page_preview=True,
+        link_preview_options=NO_PREVIEW,
         reply_to_message_id=reply_to,
     )
     with db() as conn:
@@ -628,8 +674,7 @@ def from_chat_talk(own: str, original: str | None, today: dt.date) -> tuple[str,
 
 
 MENTION_HINT = (
-    "Чтобы создать встречу, ответьте на сообщение о ней и отметьте меня, "
-    "или напишите: @{bot} Шашлыки в сб 18:00"
+    "Чтобы создать встречу, ответьте на сообщение о ней и отметьте меня, или напишите: @{bot} Шашлыки в сб 18:00"
 )
 
 
@@ -642,12 +687,17 @@ async def meet_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     source = (original.text or original.caption) if original else None
     title, when = from_chat_talk(" ".join(context.args), source, dt.datetime.now(TZ).date())
     await post_meet(
-        context, update.effective_chat.id, title or "Встреча", initiator(update), when, original.message_id if source else None
+        context,
+        update.effective_chat.id,
+        title or "Встреча",
+        initiator(update),
+        when,
+        original.message_id if source else None,
     )
 
 
 async def on_mention(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """"@bot" in a reply to a message about a get-together (or followed by its name) starts a meetup."""
+    """ "@bot" in a reply to a message about a get-together (or followed by its name) starts a meetup."""
     message = update.effective_message
     text = message.text or message.caption or ""
     mention_tag = f"@{context.bot.username}".lower()
@@ -673,7 +723,7 @@ async def meets_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
     with db() as conn:
         text = upcoming_text(conn, update.effective_chat.id)
-    await update.effective_message.reply_text(text, parse_mode=ParseMode.HTML, disable_web_page_preview=True)
+    await update.effective_message.reply_text(text, parse_mode=ParseMode.HTML, link_preview_options=NO_PREVIEW)
 
 
 async def rsvp_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -738,7 +788,12 @@ async def edit_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
             f"Отменить встречу «{esc(meet['title'])}»? Карточка в группе останется с пометкой «Отменена».",
             parse_mode=ParseMode.HTML,
             reply_markup=InlineKeyboardMarkup(
-                [[InlineKeyboardButton("🚫 Да, отменить", callback_data=f"e:{mid}:cancel"), InlineKeyboardButton("↩️ Нет", callback_data=f"e:{mid}:back")]]
+                [
+                    [
+                        InlineKeyboardButton("🚫 Да, отменить", callback_data=f"e:{mid}:cancel"),
+                        InlineKeyboardButton("↩️ Нет", callback_data=f"e:{mid}:back"),
+                    ]
+                ]
             ),
         )
         return
@@ -763,7 +818,8 @@ async def edit_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         await query.answer("📌 Отметил бронь")
         await refresh_card(context, mid)
         await query.edit_message_text(
-            ASK["booking"], reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("Без деталей", callback_data=f"e:{mid}:back")]])
+            ASK["booking"],
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("Без деталей", callback_data=f"e:{mid}:back")]]),
         )
         return
     if action == "cancel":
@@ -879,7 +935,9 @@ async def private_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         return
     await refresh_card(context, meet_id)
     menu, markup = edit_menu(meet)
-    await message.reply_text(f"✅ Сохранил, карточка в группе обновилась.\n\n{menu}", parse_mode=ParseMode.HTML, reply_markup=markup)
+    await message.reply_text(
+        f"✅ Сохранил, карточка в группе обновилась.\n\n{menu}", parse_mode=ParseMode.HTML, reply_markup=markup
+    )
 
 
 async def back_or_edit(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -938,7 +996,9 @@ async def on_card_reply(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     await message.reply_text(
         f"💡 {esc(who[1])} предлагает: {shown}.\nОрганизатор ({esc(meet['organizer_name'])}) может принять.",
         parse_mode=ParseMode.HTML,
-        reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("✅ Принять", callback_data=f"w:{meet['id']}:{day_code}:{time_code}")]]),
+        reply_markup=InlineKeyboardMarkup(
+            [[InlineKeyboardButton("✅ Принять", callback_data=f"w:{meet['id']}:{day_code}:{time_code}")]]
+        ),
     )
 
 
@@ -985,7 +1045,9 @@ async def organizer_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     await query.answer(f"Организатор — {name}")
     await refresh_card(context, meet["id"])
     text, markup = edit_menu(meet)
-    await query.edit_message_text(f"✅ Организатор теперь {esc(name)}.\n\n{text}", parse_mode=ParseMode.HTML, reply_markup=markup)
+    await query.edit_message_text(
+        f"✅ Организатор теперь {esc(name)}.\n\n{text}", parse_mode=ParseMode.HTML, reply_markup=markup
+    )
 
 
 async def poll_answer(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1010,7 +1072,11 @@ async def membership(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
 
 async def migrate_chat(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     message = update.effective_message
-    old, new = (message.chat_id, message.migrate_to_chat_id) if message.migrate_to_chat_id else (message.migrate_from_chat_id, message.chat_id)
+    old, new = (
+        (message.chat_id, message.migrate_to_chat_id)
+        if message.migrate_to_chat_id
+        else (message.migrate_from_chat_id, message.chat_id)
+    )
     with db() as conn:
         conn.execute("UPDATE meets SET chat_id = ? WHERE chat_id = ?", (new, old))
 
@@ -1028,7 +1094,11 @@ async def tick(context: ContextTypes.DEFAULT_TYPE) -> None:
             mark_reminded(conn, meet_id, kind, now)  # marked even if sending fails, so it isn't retried every minute
         with contextlib.suppress(TelegramError):
             await context.bot.send_message(
-                meet["chat_id"], text, parse_mode=ParseMode.HTML, reply_to_message_id=meet["message_id"], disable_web_page_preview=True
+                meet["chat_id"],
+                text,
+                parse_mode=ParseMode.HTML,
+                reply_to_message_id=meet["message_id"],
+                link_preview_options=NO_PREVIEW,
             )
     for meet_id in finished:
         await refresh_card(context, meet_id)
@@ -1040,13 +1110,27 @@ async def tick(context: ContextTypes.DEFAULT_TYPE) -> None:
 
 async def post_init(app: Application) -> None:
     await app.bot.set_my_commands(
-        [BotCommand("meet", "Создать встречу: /meet Шашлыки"), BotCommand("meets", "Ближайшие встречи"), BotCommand("help", "Как пользоваться")],
+        [
+            BotCommand("meet", "Создать встречу: /meet Шашлыки"),
+            BotCommand("meets", "Ближайшие встречи"),
+            BotCommand("help", "Как пользоваться"),
+        ],
         scope=BotCommandScopeAllGroupChats(),
     )
     await app.bot.set_my_commands([BotCommand("start", "Что я умею")], scope=BotCommandScopeAllPrivateChats())
 
 
+def init_sentry() -> bool:
+    """Error reporting is on only when SENTRY_DSN is set; log errors reach Sentry through its logging integration."""
+    dsn = os.environ.get("SENTRY_DSN", "").strip()
+    if not dsn:
+        return False
+    sentry_sdk.init(dsn=dsn)
+    return True
+
+
 def main() -> None:
+    init_sentry()
     connect().close()
     app = Application.builder().token(os.environ["TELEGRAM_BOT_TOKEN"]).post_init(post_init).build()
     app.add_handler(CommandHandler(["start", "help"], help_cmd))
@@ -1057,16 +1141,22 @@ def main() -> None:
     app.add_handler(CallbackQueryHandler(organizer_button, pattern=r"^o:\d+:-?\d+$"))
     app.add_handler(CallbackQueryHandler(accept_when, pattern=r"^w:\d+:(\d{8}|-):(\d{4}|-)$"))
     # replies to a card are looked at separately (group 1), so a reply that also mentions the bot reaches both
-    app.add_handler(MessageHandler(filters.ChatType.GROUPS & filters.REPLY & filters.TEXT & ~filters.COMMAND, on_card_reply), group=1)
+    app.add_handler(
+        MessageHandler(filters.ChatType.GROUPS & filters.REPLY & filters.TEXT & ~filters.COMMAND, on_card_reply),
+        group=1,
+    )
     app.add_handler(PollAnswerHandler(poll_answer))
     app.add_handler(
         MessageHandler(
-            filters.ChatType.GROUPS & ~filters.COMMAND & (filters.Entity("mention") | filters.CaptionEntity("mention")), on_mention
+            filters.ChatType.GROUPS & ~filters.COMMAND & (filters.Entity("mention") | filters.CaptionEntity("mention")),
+            on_mention,
         )
     )
     app.add_handler(ChatMemberHandler(membership, ChatMemberHandler.MY_CHAT_MEMBER))
     app.add_handler(MessageHandler(filters.StatusUpdate.MIGRATE, migrate_chat))
-    app.add_handler(MessageHandler(filters.ChatType.PRIVATE & (filters.TEXT | filters.LOCATION) & ~filters.COMMAND, private_text))
+    app.add_handler(
+        MessageHandler(filters.ChatType.PRIVATE & (filters.TEXT | filters.LOCATION) & ~filters.COMMAND, private_text)
+    )
     app.job_queue.run_repeating(tick, interval=60, first=5)
     app.run_polling(allowed_updates=["message", "callback_query", "poll_answer", "my_chat_member"])
 

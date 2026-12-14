@@ -63,7 +63,9 @@ assert len(long) <= 60 and long.endswith("…")
 
 # --- words
 assert bot.human_date(D(2026, 12, 18)) == "Пт, 18 декабря"
-assert bot.when_text(None, None, False) == "пока не назначено" and bot.when_text(None, None, True) == "🗳 голосуем за день"
+assert (
+    bot.when_text(None, None, False) == "пока не назначено" and bot.when_text(None, None, True) == "🗳 голосуем за день"
+)
 assert bot.when_text(D(2026, 12, 18), T(19, 0), True) == "Пт, 18 декабря, 19:00"
 assert bot.place_html(None) == "пока не выбрано" and bot.place_html("Del Papa <3>") == "Del Papa &lt;3&gt;"
 assert bot.place_html("Del Papa https://2gis.kz/x") == '<a href="https://2gis.kz/x">Del Papa</a>'
@@ -94,10 +96,17 @@ assert bot.apply_edit(conn, mid, "when", "пт", today) is None
 meet = bot.get_meet(conn, mid)
 assert meet["date"] == D(2026, 12, 18) and meet["time"] == T(19, 0)
 assert bot.apply_edit(conn, mid, "place", "Del Papa https://2gis.kz/x", today) is None
-assert bot.apply_edit(conn, mid, "title", "  ", today) and bot.apply_edit(conn, mid, "title", "Шашлыки у Олега", today) is None
+assert (
+    bot.apply_edit(conn, mid, "title", "  ", today)
+    and bot.apply_edit(conn, mid, "title", "Шашлыки у Олега", today) is None
+)
 assert bot.apply_edit(conn, mid, "booking", "столик на 8", today) is None
 card = bot.card_text(conn, bot.get_meet(conn, mid))
-assert "<b>Шашлыки у Олега</b>" in card and "Когда: Пт, 18 декабря, 19:00" in card and '<a href="https://2gis.kz/x">Del Papa</a>' in card
+assert (
+    "<b>Шашлыки у Олега</b>" in card
+    and "Когда: Пт, 18 декабря, 19:00" in card
+    and '<a href="https://2gis.kz/x">Del Papa</a>' in card
+)
 assert "Бронь: ✅ есть — столик на 8" in card
 
 # edit menu
@@ -112,7 +121,12 @@ assert markup.inline_keyboard[1][0].url == f"https://t.me/hokage_meet_bot?start=
 conn.execute("UPDATE meets SET booked = 0 WHERE id = ?", (mid,))
 assert bot.due_reminders(conn, dt.datetime(2026, 12, 17, 18, 59, tzinfo=TZ)) == []
 (rem,) = bot.due_reminders(conn, dt.datetime(2026, 12, 17, 19, 0, tzinfo=TZ))
-assert rem[1] == "day" and "⏰ Завтра «Шашлыки у Олега» в 19:00!" in rem[2] and "tg://user?id=1" in rem[2] and "Бронь пока не отмечена" in rem[2]
+assert (
+    rem[1] == "day"
+    and "⏰ Завтра «Шашлыки у Олега» в 19:00!" in rem[2]
+    and "tg://user?id=1" in rem[2]
+    and "Бронь пока не отмечена" in rem[2]
+)
 bot.mark_reminded(conn, mid, "day", dt.datetime(2026, 12, 17, 19, 0, tzinfo=TZ))
 assert bot.due_reminders(conn, dt.datetime(2026, 12, 17, 19, 1, tzinfo=TZ)) == []
 assert bot.due_reminders(conn, dt.datetime(2026, 12, 18, 16, 59, tzinfo=TZ)) == []
@@ -136,7 +150,8 @@ assert "Встреч пока нет" in bot.upcoming_text(conn, -1)
 
 # --- vote for a day
 conn.execute(
-    "UPDATE meets SET poll_id = 'p', poll_dates = ? WHERE id = ?", (",".join(d.isoformat() for d in bot.vote_dates(today)), other)
+    "UPDATE meets SET poll_id = 'p', poll_dates = ? WHERE id = ?",
+    (",".join(d.isoformat() for d in bot.vote_dates(today)), other),
 )
 meet = bot.get_meet(conn, other)
 assert "голосуем за день" in bot.card_text(conn, meet)
@@ -192,8 +207,13 @@ def group_update(user_id, name, sender_chat=None, text=None, reply_to=None):
         replies.append(text)
 
     message = NS(
-        sender_chat=sender_chat, from_user=NS(id=user_id, full_name=name, is_bot=False), reply_text=reply_text, text=text, caption=None,
-        reply_to_message=reply_to, message_id=900,
+        sender_chat=sender_chat,
+        from_user=NS(id=user_id, full_name=name, is_bot=False),
+        reply_text=reply_text,
+        text=text,
+        caption=None,
+        reply_to_message=reply_to,
+        message_id=900,
     )
     chat = NS(id=CHAT, type="supergroup")
     return NS(effective_message=message, effective_chat=chat, effective_user=message.from_user), replies
@@ -204,7 +224,9 @@ u, _ = group_update(5, "Бота")
 run(bot.meet_cmd(u, ctx))
 new = conn.execute("SELECT max(id) FROM meets").fetchone()[0]
 meet = bot.get_meet(conn, new)
-assert meet["title"] == "Боулинг" and meet["organizer_name"] == "Бота" and meet["message_id"] == 100 + len(fake_bot.sent)
+assert (
+    meet["title"] == "Боулинг" and meet["organizer_name"] == "Бота" and meet["message_id"] == 100 + len(fake_bot.sent)
+)
 assert bot.rsvps(conn, new)[bot.GO] == [(5, "Бота")]  # the organizer is counted in
 assert "Идут (1): Бота" in fake_bot.sent[-1][1]
 
@@ -250,7 +272,11 @@ text, markup = bot.organizer_menu(conn, bot.get_meet(conn, anon), 6)
 assert [b.text for row in markup.inline_keyboard for b in row] == ["🤔 Ами", "🙋 Я", "↩️ Назад"]
 assert "Выбрать пока не из кого" in bot.organizer_menu(conn, bot.get_meet(conn, new), 5)[0]
 run(bot.organizer_button(tap(f"o:{anon}:7", 6, "Диана"), ctx))
-assert bot.get_meet(conn, anon)["organizer_name"] == "Ами" and answers[-1][0] == "edit" and "Организатор теперь Ами" in answers[-1][1]
+assert (
+    bot.get_meet(conn, anon)["organizer_name"] == "Ами"
+    and answers[-1][0] == "edit"
+    and "Организатор теперь Ами" in answers[-1][1]
+)
 assert "Организатор: Ами" in fake_bot.edits[-1][2]
 run(bot.organizer_button(tap(f"o:{anon}:6", 6, "Диана"), ctx))
 assert bot.get_meet(conn, anon)["organizer_name"] == "Диана"
@@ -261,7 +287,9 @@ assert answers[-1].startswith("Менять встречу может") and bot.
 
 # booking: on, details asked; off again
 run(bot.back_or_edit(tap(f"e:{new}:book", 5, "Бота"), ctx))
-assert bot.get_meet(conn, new)["booked"] == 1 and conn.execute("SELECT field FROM editing WHERE user_id = 5").fetchone() == ("booking",)
+assert bot.get_meet(conn, new)["booked"] == 1 and conn.execute(
+    "SELECT field FROM editing WHERE user_id = 5"
+).fetchone() == ("booking",)
 assert "Бронь: ✅ есть" in fake_bot.edits[-1][2]
 run(bot.back_or_edit(tap(f"e:{new}:back", 5, "Бота"), ctx))
 assert conn.execute("SELECT 1 FROM editing WHERE user_id = 5").fetchone() is None
@@ -279,14 +307,24 @@ assert answers[-1] == "Эта встреча уже закрыта."
 
 # --- "@bot" in a reply to a message about a get-together
 newest = lambda: bot.get_meet(conn, conn.execute("SELECT max(id) FROM meets").fetchone()[0])  # noqa: E731
-idea = NS(text="Го на шашлыки в субботу в 18:00?", caption=None, message_id=777, sender_chat=None, from_user=NS(id=2, full_name="Дима", is_bot=False))
+idea = NS(
+    text="Го на шашлыки в субботу в 18:00?",
+    caption=None,
+    message_id=777,
+    sender_chat=None,
+    from_user=NS(id=2, full_name="Дима", is_bot=False),
+)
 u, replies = group_update(5, "Бота", text="@Hokage_Meet_Bot", reply_to=idea)
 run(bot.on_mention(u, ctx))
 meet = newest()
 assert meet["title"] == "Го на шашлыки в субботу в 18:00" and meet["date"].weekday() == 5  # handlers use the real today
 assert meet["time"] == T(18, 0) and fake_bot.replied_to[-1] == 777
 # the one who suggested it organizes and is counted in; the one who tagged the bot isn't signed up for them
-assert meet["organizer_name"] == "Дима" and meet["organizer_id"] == 2 and bot.rsvps(conn, meet["id"])[bot.GO] == [(2, "Дима")]
+assert (
+    meet["organizer_name"] == "Дима"
+    and meet["organizer_id"] == 2
+    and bot.rsvps(conn, meet["id"])[bot.GO] == [(2, "Дима")]
+)
 # no reply: the text after the mention is the meetup
 u, replies = group_update(5, "Бота", text="@hokage_meet_bot Боулинг завтра в 20:00")
 run(bot.on_mention(u, ctx))
@@ -302,16 +340,49 @@ u, replies = group_update(5, "Бота", text="@diana_k63 ты идёшь?")
 run(bot.on_mention(u, ctx))
 assert newest()["id"] == before and replies == []
 # /meet as a reply works the same way
-u, _ = group_update(5, "Бота", text="/meet", reply_to=NS(text="кино в пятницу?", caption=None, message_id=555, sender_chat=None, from_user=NS(id=3, full_name="Ами", is_bot=False)))
+u, _ = group_update(
+    5,
+    "Бота",
+    text="/meet",
+    reply_to=NS(
+        text="кино в пятницу?",
+        caption=None,
+        message_id=555,
+        sender_chat=None,
+        from_user=NS(id=3, full_name="Ами", is_bot=False),
+    ),
+)
 run(bot.meet_cmd(u, NS(bot=fake_bot, args=[])))
 assert newest()["title"] == "Кино в пятницу" and newest()["date"].weekday() == 4
 assert fake_bot.replied_to[-1] == 555 and newest()["organizer_name"] == "Ами"
 # a reply to a bot's message: the one who asked organizes
-u, _ = group_update(5, "Бота", text="@hokage_meet_bot", reply_to=NS(text="Напоминание: кино", caption=None, message_id=556, sender_chat=None, from_user=NS(id=99, full_name="SomeBot", is_bot=True)))
+u, _ = group_update(
+    5,
+    "Бота",
+    text="@hokage_meet_bot",
+    reply_to=NS(
+        text="Напоминание: кино",
+        caption=None,
+        message_id=556,
+        sender_chat=None,
+        from_user=NS(id=99, full_name="SomeBot", is_bot=True),
+    ),
+)
 run(bot.on_mention(u, ctx))
 assert newest()["organizer_name"] == "Бота"
 # an anonymous admin's suggestion: the group organizes, nobody is signed up
-u, _ = group_update(5, "Бота", text="@hokage_meet_bot", reply_to=NS(text="Каток в вс", caption=None, message_id=557, sender_chat=NS(id=CHAT, title="Герои БК"), from_user=NS(id=1087968824, full_name="Group", is_bot=True)))
+u, _ = group_update(
+    5,
+    "Бота",
+    text="@hokage_meet_bot",
+    reply_to=NS(
+        text="Каток в вс",
+        caption=None,
+        message_id=557,
+        sender_chat=NS(id=CHAT, title="Герои БК"),
+        from_user=NS(id=1087968824, full_name="Group", is_bot=True),
+    ),
+)
 run(bot.on_mention(u, ctx))
 assert newest()["organizer_name"] == "Герои БК" and bot.rsvps(conn, newest()["id"])[bot.GO] == []
 
@@ -337,7 +408,11 @@ run(bot.accept_when(tap(f"w:{poker}:20261218:-", 7, "Ами"), ctx))
 assert answers[-1].startswith("Принять может") and bot.get_meet(conn, poker)["date"] != D(2026, 12, 18)
 run(bot.accept_when(tap(f"w:{poker}:20261218:-", 5, "Бота"), ctx))
 meet = bot.get_meet(conn, poker)
-assert meet["date"] == D(2026, 12, 18) and meet["time"] == T(19, 30) and answers[-1][1] == "✅ Принято: Пт, 18 декабря, 19:30"
+assert (
+    meet["date"] == D(2026, 12, 18)
+    and meet["time"] == T(19, 30)
+    and answers[-1][1] == "✅ Принято: Пт, 18 декабря, 19:30"
+)
 assert bot.when_code(D(2026, 12, 18), None) == ("20261218", "-")
 # a reply to someone else's message is not about a card; a mention in reply to a card makes no new meetup
 u, replies = group_update(5, "Бота", text="среда", reply_to=NS(message_id=1, from_user=NS(id=2, is_bot=False)))
@@ -348,4 +423,156 @@ u, replies = group_update(5, "Бота", text="@hokage_meet_bot среда", rep
 run(bot.on_mention(u, ctx))
 assert conn.execute("SELECT COUNT(*) FROM meets").fetchone()[0] == count
 
+# --- the remaining handlers: help, list, editing in private, polls, membership, migration, tick
+ORG = 7
+hid = bot.create_meet(conn, CHAT, "Квиз", ORG, "Орг")
+conn.execute("UPDATE meets SET message_id = 500 WHERE id = ?", (hid,))
+private_ctx = NS(bot=fake_bot, args=[])
+
+
+def private_update(user_id, text=None, location=None):
+    replies = []
+
+    async def reply_text(text, **kw):
+        replies.append(text)
+
+    message = NS(text=text, location=location, reply_text=reply_text, message_id=1)
+    user = NS(id=user_id, full_name="Орг", is_bot=False)
+    return NS(effective_message=message, effective_chat=NS(id=user_id, type="private"), effective_user=user), replies
+
+
+# /start and /help: group hint, private welcome, deep link to the editor
+u, replies = group_update(ORG, "Орг")
+run(bot.help_cmd(u, private_ctx))
+assert len(replies) == 1 and "hokage_meet_bot" in replies[0]
+u, replies = private_update(ORG)
+run(bot.help_cmd(u, private_ctx))
+assert replies == [bot.PRIVATE_HELP]
+u, replies = private_update(ORG)
+run(bot.help_cmd(u, NS(bot=fake_bot, args=[f"m{hid}"])))
+assert "Квиз" in replies[0]
+u, replies = private_update(99)  # not the organizer, not an admin
+run(bot.help_cmd(u, NS(bot=fake_bot, args=[f"m{hid}"])))
+assert replies == [bot.NOT_ALLOWED]
+u, replies = private_update(ORG)
+run(bot.help_cmd(u, NS(bot=fake_bot, args=["m999999"])))
+assert replies == ["Эта встреча уже закрыта."]
+
+# /meets lists active meetups in a group and falls back to the help in private
+u, replies = group_update(ORG, "Орг")
+run(bot.meets_cmd(u, private_ctx))
+assert "Квиз" in replies[0]
+u, replies = private_update(ORG)
+run(bot.meets_cmd(u, private_ctx))
+assert replies == [bot.PRIVATE_HELP]
+
+# edit buttons: stranger refused, organizer starts editing the title
+run(bot.edit_button(tap(f"e:{hid}:title", 99, "Чужой"), private_ctx))
+assert answers[-1] == bot.NOT_ALLOWED
+run(bot.edit_button(tap("e:999999:title", ORG, "Орг"), private_ctx))
+assert answers[-1] == "Эта встреча уже закрыта."
+run(bot.edit_button(tap(f"e:{hid}:title", ORG, "Орг"), private_ctx))
+assert conn.execute("SELECT meet_id, field FROM editing WHERE user_id = ?", (ORG,)).fetchone() == (hid, "title")
+
+# the next private message is the new title; without an edit in progress the bot explains how to start
+u, replies = private_update(ORG, text="Квиз-вечер")
+run(bot.private_text(u, private_ctx))
+assert bot.get_meet(conn, hid)["title"] == "Квиз-вечер" and "Сохранил" in replies[0]
+assert conn.execute("SELECT COUNT(*) FROM editing WHERE user_id = ?", (ORG,)).fetchone() == (0,)
+u, replies = private_update(ORG, text="что-то")
+run(bot.private_text(u, private_ctx))
+assert "Изменить" in replies[0]
+run(bot.edit_button(tap(f"e:{hid}:title", ORG, "Орг"), private_ctx))
+u, replies = private_update(ORG, location=NS(longitude=76.9, latitude=43.2))
+run(bot.private_text(u, private_ctx))
+assert replies == ["Геолокация подходит только для места."]
+run(bot.edit_button(tap(f"e:{hid}:place", ORG, "Орг"), private_ctx))
+u, replies = private_update(ORG, location=NS(longitude=76.9, latitude=43.2))
+run(bot.private_text(u, private_ctx))
+assert "2gis.kz/geo/76.9,43.2" in bot.get_meet(conn, hid)["place"]
+
+# poll answers are recorded only for known polls
+conn.execute("UPDATE meets SET poll_id = 'poll-1' WHERE id = ?", (hid,))
+voter = NS(id=11, full_name="Голосующий")
+run(bot.poll_answer(NS(poll_answer=NS(poll_id="poll-1", user=voter, voter_chat=None, option_ids=[0, 2])), private_ctx))
+run(bot.poll_answer(NS(poll_answer=NS(poll_id="other", user=voter, voter_chat=None, option_ids=[1])), private_ctx))
+run(bot.poll_answer(NS(poll_answer=NS(poll_id="poll-1", user=None, voter_chat=None, option_ids=[1])), private_ctx))
+assert conn.execute("SELECT user_id, options FROM votes WHERE poll_id = 'poll-1'").fetchall() == [(11, "0,2")]
+assert conn.execute("SELECT COUNT(*) FROM votes WHERE poll_id = 'other'").fetchone() == (0,)
+
+
+# the bot is added to a group: it introduces itself once, and ignores leaving and private chats
+def member_update(old, new, chat_type="supergroup"):
+    return NS(
+        my_chat_member=NS(
+            chat=NS(id=CHAT, type=chat_type),
+            old_chat_member=NS(status=old),
+            new_chat_member=NS(status=new),
+        )
+    )
+
+
+fake_bot.sent.clear()
+run(bot.membership(member_update("left", "member"), private_ctx))
+assert len(fake_bot.sent) == 1 and "hokage_meet_bot" in fake_bot.sent[0][1]
+fake_bot.sent.clear()
+run(bot.membership(member_update("member", "left"), private_ctx))
+run(bot.membership(member_update("left", "member", "private"), private_ctx))
+assert fake_bot.sent == []
+
+# group upgraded to a supergroup: meetups follow it
+OLD_CHAT, NEW_CHAT = -4242, -1004242
+mig = bot.create_meet(conn, OLD_CHAT, "Переезд", ORG, "Орг")
+run(
+    bot.migrate_chat(
+        NS(effective_message=NS(migrate_to_chat_id=NEW_CHAT, migrate_from_chat_id=None, chat_id=OLD_CHAT)), private_ctx
+    )
+)
+assert bot.get_meet(conn, mig)["chat_id"] == NEW_CHAT
+run(
+    bot.migrate_chat(
+        NS(effective_message=NS(migrate_to_chat_id=None, migrate_from_chat_id=NEW_CHAT, chat_id=OLD_CHAT)), private_ctx
+    )
+)
+assert bot.get_meet(conn, mig)["chat_id"] == OLD_CHAT
+
+# the minute tick: reminder the evening before (once), then the finished meetup is closed
+tick_meet = bot.create_meet(conn, CHAT, "Тик", ORG, "Орг")
+conn.execute("UPDATE meets SET message_id = 501, date = ?, time = '19:00' WHERE id = ?", ("2026-12-15", tick_meet))
+evening = dt.datetime(2026, 12, 14, 20, 0, tzinfo=bot.TZ)
+real_dt = bot.dt
+
+
+class FrozenDatetime(real_dt.datetime):
+    @classmethod
+    def now(cls, tz=None):
+        return frozen[0]
+
+
+frozen = [evening]
+bot.dt = NS(**{k: getattr(real_dt, k) for k in dir(real_dt) if not k.startswith("__")})
+bot.dt.datetime = FrozenDatetime
+try:
+    fake_bot.sent.clear()
+    run(bot.tick(private_ctx))
+    run(bot.tick(private_ctx))
+    assert len([m for m in fake_bot.sent if "Завтра «Тик»" in m[1]]) == 1, fake_bot.sent
+    frozen[0] = dt.datetime(2026, 12, 20, 12, 0, tzinfo=bot.TZ)
+    run(bot.tick(private_ctx))
+    assert bot.get_meet(conn, tick_meet)["status"] == "done"
+finally:
+    bot.dt = real_dt
+
+# --- sentry is off unless SENTRY_DSN is set -----------------------------------
+os.environ.pop("SENTRY_DSN", None)
+assert bot.init_sentry() is False
+os.environ["SENTRY_DSN"] = "https://key@o0.ingest.sentry.io/1"
+assert bot.init_sentry() is True
+os.environ.pop("SENTRY_DSN")
+
 print("ok")
+
+
+def test_all_checks_ran():
+    # The checks above run at import time (a failed assert is a collection error); pytest needs one test to report.
+    assert True
