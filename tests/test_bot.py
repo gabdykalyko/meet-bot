@@ -423,6 +423,78 @@ u, replies = group_update(5, "Бота", text="@hokage_meet_bot среда", rep
 run(bot.on_mention(u, ctx))
 assert conn.execute("SELECT COUNT(*) FROM meets").fetchone()[0] == count
 
+# --- a reply to a non-card message of the bot (the intro, /help) is a meetup request
+import logging  # noqa: E402
+
+
+class Capture(logging.Handler):
+    def __init__(self):
+        super().__init__()
+        self.lines = []
+
+    def emit(self, record):
+        self.lines.append(record.getMessage())
+
+
+capture = Capture()
+bot.log.addHandler(capture)
+bot.log.setLevel(logging.INFO)  # pytest may leave the root logger at WARNING
+intro = NS(
+    message_id=4200, from_user=NS(id=4242, is_bot=True), text="📅 Я помогаю собраться.", caption=None, sender_chat=None
+)
+intro.reply_to_message = None
+before = newest()["id"]
+u, replies = group_update(5, "Бота", text="Калик пятница 18 декабря", reply_to=intro)
+run(bot.on_card_reply(u, ctx))
+meet = newest()
+assert meet["id"] == before + 1 and meet["title"] == "Калик пятница 18 декабря"
+assert meet["date"] == D(2026, 12, 18) and meet["organizer_name"] == "Бота" and fake_bot.replied_to[-1] == 900
+assert any(line.startswith("meet created: ") and "via=reply" in line for line in capture.lines)
+# with a mention inside, the mention is dropped from the title
+u, replies = group_update(5, "Бота", text="@hokage_meet_bot Шашлыки в субботу", reply_to=intro)
+run(bot.on_card_reply(u, ctx))
+assert newest()["title"] == "Шашлыки в субботу" and newest()["date"].weekday() == 5
+# nothing to make a title of: a hint, no meetup
+before = newest()["id"]
+u, replies = group_update(5, "Бота", text="@hokage_meet_bot", reply_to=intro)
+run(bot.on_card_reply(u, ctx))
+assert newest()["id"] == before and len(replies) == 1 and "/meet@hokage_meet_bot" in replies[0]
+assert any("hint sent" in line for line in capture.lines)
+# a reply from another bot is nobody's request
+u, replies = group_update(5, "Бота", text="Шашлыки", reply_to=intro)
+u.effective_message.from_user = NS(id=99, full_name="Other", is_bot=True)
+run(bot.on_card_reply(u, ctx))
+assert newest()["id"] == before and replies == []
+# a reminder under a card is not the intro: replying "ок" to it makes no meetup
+reminder = NS(
+    message_id=43,
+    from_user=NS(id=4242, is_bot=True),
+    text="Завтра в 19:00",
+    caption=None,
+    sender_chat=None,
+    reply_to_message=card,
+)
+u, replies = group_update(2, "Олег", text="Ок, буду", reply_to=reminder)
+run(bot.on_card_reply(u, ctx))
+assert newest()["id"] == before and replies == []
+# ignored updates leave a trace
+capture.lines.clear()
+u, replies = group_update(5, "Бота", text="среда", reply_to=NS(message_id=1, from_user=NS(id=2, is_bot=False)))
+run(bot.on_card_reply(u, ctx))
+assert capture.lines == ["ignored: chat=%s message=900 reason=reply to someone else's message" % CHAT]
+u, replies = group_update(5, "Бота", text="@diana_k63 ты идёшь?")
+run(bot.on_mention(u, ctx))
+assert capture.lines[-1].endswith("reason=mention of someone else")
+u, _ = group_update(5, "Бота", text="/meet")
+run(bot.meet_cmd(u, NS(bot=fake_bot, args=["Кино"])))
+assert capture.lines[-1].startswith("meet created: ") and "via=command" in capture.lines[-1]
+bot.log.removeHandler(capture)
+
+# the intro names the bot in commands and explains the admin right
+text = bot.GROUP_HELP.format(bot="hokage_meet_bot")
+assert "/meet@hokage_meet_bot Шашлыки в субботу" in text and "@hokage_meet_bot Шашлыки в сб" in text
+assert "«Закреплять сообщения»" in text and "ответом на это сообщение" in text
+
 # --- the remaining handlers: help, list, editing in private, polls, membership, migration, tick
 ORG = 7
 hid = bot.create_meet(conn, CHAT, "Квиз", ORG, "Орг")

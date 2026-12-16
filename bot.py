@@ -86,13 +86,24 @@ CANT = "😢 Не могу на этой неделе"
 
 GROUP_HELP = (
     "📅 Я помогаю собраться.\n\n"
-    "Создать встречу: ответьте на сообщение про неё и отметьте меня (@{bot}), "
-    "или напишите /meet Шашлыки в сб 18:00. В чате появится карточка: кто организатор, когда, где, есть ли бронь "
-    "и кто идёт. Каждый отмечается кнопками ✅ Иду / 🤔 Может / ❌ Не иду.\n\n"
+    "Создать встречу:\n"
+    "• /meet@{bot} Шашлыки в субботу\n"
+    "• @{bot} Шашлыки в сб 18:00\n"
+    "• ответом на чьё-то сообщение про встречу: отметьте меня (@{bot}) или напишите /meet@{bot}\n"
+    "• ответом на это сообщение: просто напишите, например, «Шашлыки в субботу 18:00»\n\n"
+    "В чате появится карточка: кто организатор, когда, где, есть ли бронь и кто идёт. "
+    "Каждый отмечается кнопками ✅ Иду / 🤔 Может / ❌ Не иду.\n\n"
     "Организатор заполняет время и место в личке со мной (кнопка «✏️ Изменить»), "
     "может запустить голосование за день. Накануне в 19:00 и за 2 часа до встречи я напомню тем, кто идёт.\n\n"
-    "/meets — ближайшие встречи.\n\n"
-    "🔒 Переписку я не читаю: вижу только команды, сообщения, где меня отметили, и нажатия кнопок."
+    "/meets@{bot} — ближайшие встречи.\n\n"
+    "💡 Если в группе несколько ботов, Telegram может отдать команду без @{bot} не мне. "
+    "Сделайте меня админом и включите только право «Закреплять сообщения»: тогда сработает и простой /meet, "
+    "а карточки я буду закреплять.\n\n"
+    "🔒 Переписку я не читаю: вижу только команды, сообщения, где меня отметили или ответили мне, и нажатия кнопок."
+)
+REPLY_HINT = (
+    "Не понял, что за встреча. Ответьте названием и, если нужно, днём и временем: «Шашлыки в субботу 18:00». "
+    "Или напишите /meet@{bot} Шашлыки в субботу."
 )
 PRIVATE_HELP = (
     "📅 Я помогаю собраться компанией: время, место, бронь и кто идёт — в одной карточке в группе.\n\n"
@@ -574,6 +585,12 @@ def sender_of(message) -> tuple[int, str] | None:
     return None
 
 
+def ignored(update: Update, reason: str) -> None:
+    """Trace a group update the bot did nothing with (no message text: only ids and the reason)."""
+    message, chat = update.effective_message, update.effective_chat
+    log.info("ignored: chat=%s message=%s reason=%s", chat.id, message.message_id if message else None, reason)
+
+
 def author(update: Update) -> tuple[int, str]:
     return sender_of(update.effective_message) or (update.effective_user.id, update.effective_user.full_name)
 
@@ -640,6 +657,7 @@ async def post_meet(
     organizer: tuple[int, str],
     when: tuple[dt.date | None, dt.time | None] | None = None,
     reply_to: int | None = None,
+    via: str = "command",
 ) -> int:
     """Create a meetup, post its card (under the message it came from) and pin it."""
     organizer_id, organizer_name = organizer
@@ -661,8 +679,21 @@ async def post_meet(
     )
     with db() as conn:
         conn.execute("UPDATE meets SET message_id = ? WHERE id = ?", (message.message_id, meet_id))
-    with contextlib.suppress(TelegramError):
+    pinned = True
+    try:
         await context.bot.pin_chat_message(chat_id, message.message_id, disable_notification=True)
+    except TelegramError as e:
+        pinned = False
+        log.info("pin failed: chat=%s meet=%s: %s", chat_id, meet_id, e)
+    log.info(
+        "meet created: id=%s chat=%s via=%s organizer=%s pinned=%s dated=%s",
+        meet_id,
+        chat_id,
+        via,
+        organizer_id,
+        pinned,
+        bool(when and when[0]),
+    )
     return meet_id
 
 
@@ -693,6 +724,7 @@ async def meet_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         initiator(update),
         when,
         original.message_id if source else None,
+        "command",
     )
 
 
@@ -702,19 +734,22 @@ async def on_mention(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     text = message.text or message.caption or ""
     mention_tag = f"@{context.bot.username}".lower()
     if mention_tag not in text.lower():
+        ignored(update, "mention of someone else")
         return
     original = message.reply_to_message
     if original and original.from_user and original.from_user.id == context.bot.id:
-        return  # a reply to one of my cards is handled by on_card_reply
+        ignored(update, "mention in a reply to my message (on_card_reply handles it)")
+        return  # a reply to one of my messages is handled by on_card_reply
     source = (original.text or original.caption) if original else None
     own = re.sub(re.escape(mention_tag), "", text, flags=re.IGNORECASE)
     log.info("mention: reply=%s, own_text=%s", original is not None, bool(own.strip()))
     title, when = from_chat_talk(own, source, dt.datetime.now(TZ).date())
     if not title:
         await message.reply_text(MENTION_HINT.format(bot=context.bot.username))
+        ignored(update, "mention without a title: hint sent")
         return
     reply_to = original.message_id if source else message.message_id
-    await post_meet(context, update.effective_chat.id, title, initiator(update), when, reply_to)
+    await post_meet(context, update.effective_chat.id, title, initiator(update), when, reply_to, "mention")
 
 
 async def meets_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -965,22 +1000,53 @@ def when_code(date: dt.date | None, time: dt.time | None) -> str:
     return f"{date:%Y%m%d}" if date else "-", f"{time:%H%M}" if time else "-"
 
 
+async def reply_to_bot(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """A reply to one of my non-card messages (the intro, /help): the text is a meetup request, like /meet or a mention."""
+    message = update.effective_message
+    who = sender_of(message)
+    if not who:
+        ignored(update, "reply to my message from a bot")
+        return
+    text = re.sub(re.escape(f"@{context.bot.username}"), "", message.text or "", flags=re.IGNORECASE)
+    title, when = from_chat_talk(text, None, dt.datetime.now(TZ).date())
+    if not title:
+        await message.reply_text(REPLY_HINT.format(bot=context.bot.username))
+        ignored(update, "reply to my message without a title: hint sent")
+        return
+    await post_meet(context, update.effective_chat.id, title, initiator(update), when, message.message_id, "reply")
+
+
 async def on_card_reply(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """A reply to a meetup card naming a day or time: the organizer's sets it, anyone else's is a suggestion."""
+    """A reply to a meetup card naming a day or time: the organizer's sets it, anyone else's is a suggestion.
+
+    A reply to any other message of mine is a meetup request (see reply_to_bot)."""
     message, chat = update.effective_message, update.effective_chat
     original = message.reply_to_message
     if not original or not original.from_user or original.from_user.id != context.bot.id:
+        ignored(update, "reply to someone else's message")
         return
     with db() as conn:
         meet = meet_by_card(conn, chat.id, original.message_id)
-    if not meet or meet["status"] != "active":
+    if not meet:
+        parent = getattr(original, "reply_to_message", None)
+        if parent:
+            with db() as conn:
+                if meet_by_card(conn, chat.id, parent.message_id):  # a reminder under a card, not the intro
+                    ignored(update, "reply to a reminder")
+                    return
+        await reply_to_bot(update, context)
+        return
+    if meet["status"] != "active":
+        ignored(update, f"reply to a {meet['status']} card")
         return
     today = dt.datetime.now(TZ).date()
     when = parse_when(message.text or "", today, strict=False)
     if not when:
+        ignored(update, "reply to a card without a day or time")
         return
     who = sender_of(message)
     if not who:
+        ignored(update, "reply to a card from a bot")
         return
     is_organizer = who[0] == meet["organizer_id"] or who[0] == chat.id or await is_admin(context.bot, chat.id, who[0])
     date, time = when
