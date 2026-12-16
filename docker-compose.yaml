@@ -7,6 +7,8 @@ services:
     restart: unless-stopped
     mem_limit: 128m
     mem_reservation: 64m
+    security_opt:
+      - no-new-privileges:true
     volumes:
       - data:/data
 

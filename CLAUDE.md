@@ -12,6 +12,9 @@ pip install -r requirements-dev.txt
 TELEGRAM_BOT_TOKEN=... python bot.py
 ```
 
+## Зависимости
+`requirements.in` / `requirements-dev.in` — что ставим, `requirements*.txt` — lock с хешами. После правки `.in`: `pip-compile --generate-hashes --allow-unsafe --strip-extras --no-emit-index-url -o requirements.txt requirements.in` (и так же для dev), на Python 3.13.
+
 ## Тесты и линт
 ```sh
 ruff check . && ruff format --check . && pytest

@@ -11,6 +11,8 @@ os.environ["DB_PATH"] = os.path.join(tempfile.mkdtemp(), "test.db")
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 import bot  # noqa: E402
 
+bot.CREATE_LIMIT = 1000  # the flood limit is checked on its own below
+
 TZ = bot.TZ
 CHAT = -1003967920182
 today = dt.date(2026, 12, 14)  # Monday
@@ -68,8 +70,16 @@ assert (
 )
 assert bot.when_text(D(2026, 12, 18), T(19, 0), True) == "Пт, 18 декабря, 19:00"
 assert bot.place_html(None) == "пока не выбрано" and bot.place_html("Del Papa <3>") == "Del Papa &lt;3&gt;"
-assert bot.place_html("Del Papa https://2gis.kz/x") == '<a href="https://2gis.kz/x">Del Papa</a>'
-assert bot.place_html("https://2gis.kz/x") == '<a href="https://2gis.kz/x">на карте</a>'
+assert bot.place_html("Del Papa https://2gis.kz/x") == '<a href="https://2gis.kz/x">Del Papa</a> (2gis.kz)'
+assert bot.place_html("https://2gis.kz/x") == '<a href="https://2gis.kz/x">на карте</a> (2gis.kz)'
+# a label can't hide where a link goes
+assert (
+    bot.place_html("Ресторан https://evil.example/login")
+    == '<a href="https://evil.example/login">Ресторан</a> (evil.example)'
+)
+# numbers too big for a date are not understood instead of crashing the handler
+assert bot.parse_when("99999999999 декабря", today) is None
+assert bot.parse_when("шашлыки 99999999999 декабря в 18:00", today, strict=False) == (None, T(18, 0))
 
 # --- a meetup's life
 conn = bot.connect()
@@ -173,7 +183,8 @@ class FakeBot:
     id = 4242
 
     def __init__(self):
-        self.sent, self.edits, self.admins, self.replied_to = [], [], set(), []
+        self.sent, self.edits, self.admins, self.replied_to, self.pins = [], [], set(), [], []
+        self.members_may_pin = False
 
     async def send_message(self, chat_id, text, **kw):
         self.sent.append((chat_id, text))
@@ -183,8 +194,11 @@ class FakeBot:
     async def edit_message_text(self, text, chat_id, message_id, **kw):
         self.edits.append((chat_id, message_id, text, kw.get("reply_markup")))
 
-    async def pin_chat_message(self, *a, **kw):
-        pass
+    async def pin_chat_message(self, chat_id, message_id, **kw):
+        self.pins.append(message_id)
+
+    async def get_chat(self, chat_id):
+        return NS(permissions=NS(can_pin_messages=self.members_may_pin))
 
     async def unpin_chat_message(self, *a, **kw):
         pass
@@ -241,21 +255,50 @@ assert bot.get_meet(conn, anon)["title"] == "Встреча"
 answers = []
 
 
-def tap(data, user_id, name):
+def tap(data, user_id, name, chat=None, message_id=1):
+    """A button tapped in the user's private chat with the bot, unless a chat is given."""
+
     async def answer(text=None, **kw):
         answers.append(text)
 
     async def edit_message_text(text, **kw):
         answers.append(("edit", text))
 
-    query = NS(data=data, from_user=NS(id=user_id, full_name=name), answer=answer, edit_message_text=edit_message_text)
+    message = NS(chat=chat or NS(id=user_id, type="private"), message_id=message_id)
+    query = NS(
+        data=data,
+        from_user=NS(id=user_id, full_name=name),
+        message=message,
+        answer=answer,
+        edit_message_text=edit_message_text,
+    )
     return NS(callback_query=query, effective_user=query.from_user)
 
 
-run(bot.rsvp_button(tap(f"r:{new}:maybe", 6, "Диана"), ctx))
+GROUP = NS(id=CHAT, type="supergroup")
+
+
+def card_tap(data, user_id, name, meet_id):
+    """A button tapped under the meetup's card in the group."""
+    return tap(data, user_id, name, GROUP, bot.get_meet(conn, meet_id)["message_id"])
+
+
+run(bot.rsvp_button(card_tap(f"r:{new}:maybe", 6, "Диана", new), ctx))
 assert answers[-1] == "Отметил: 🤔 Может" and "Может (1): Диана" in fake_bot.edits[-1][2]
-run(bot.rsvp_button(tap(f"r:{new}:maybe", 6, "Диана"), ctx))
+run(bot.rsvp_button(card_tap(f"r:{new}:maybe", 6, "Диана", new), ctx))
 assert answers[-1] == "Убрал отметку"
+# forged callback data: an rsvp for this meetup tapped anywhere but under its card is refused
+run(bot.rsvp_button(tap(f"r:{new}:go", 66, "Чужой"), ctx))  # from a private chat
+run(bot.rsvp_button(tap(f"r:{new}:go", 66, "Чужой", NS(id=-100555, type="supergroup"), 1), ctx))  # another group
+run(bot.rsvp_button(tap(f"r:{new}:go", 66, "Чужой", GROUP, 1), ctx))  # another message of this group
+assert answers[-3:] == [bot.STALE] * 3 and all(u != 66 for u, _ in bot.rsvps(conn, new)[bot.GO])
+# edit menus work only in private: a forged "back" on the group card neither shows nor edits anything
+edits_before = len(answers)
+run(bot.back_or_edit(card_tap(f"e:{new}:back", 5, "Бота", new), ctx))
+run(bot.back_or_edit(card_tap(f"e:{new}:title", 5, "Бота", new), ctx))
+assert answers[edits_before:] == [bot.PRIVATE_ONLY, bot.PRIVATE_ONLY]
+run(bot.back_or_edit(tap(f"e:{new}:back", 66, "Чужой"), ctx))  # in private, but not the organizer or an admin
+assert answers[-1] == bot.NOT_ALLOWED
 
 # only the organizer or an admin can edit; anyone else is told why
 run(bot.back_or_edit(tap(f"e:{new}:title", 6, "Диана"), ctx))
@@ -302,7 +345,7 @@ assert bot.get_meet(conn, new)["status"] == "active" and "Отменить вс�
 run(bot.back_or_edit(tap(f"e:{new}:cancel", 5, "Бота"), ctx))
 assert bot.get_meet(conn, new)["status"] == "cancelled"
 assert fake_bot.edits[-1][2].startswith("🚫 Отменена: ") and fake_bot.edits[-1][3] is None
-run(bot.rsvp_button(tap(f"r:{new}:go", 7, "Ами"), ctx))
+run(bot.rsvp_button(card_tap(f"r:{new}:go", 7, "Ами", new), ctx))
 assert answers[-1] == "Эта встреча уже закрыта."
 
 # --- "@bot" in a reply to a message about a get-together
@@ -403,15 +446,24 @@ assert meet["date"].weekday() == 2 and meet["time"] == T(20, 0) and replies[0].s
 u, replies = group_update(1087968824, "Group", sender_chat=NS(id=CHAT, title="Герои БК"), text="19:30", reply_to=card)
 run(bot.on_card_reply(u, ctx))  # an anonymous admin counts as the organizer
 assert bot.get_meet(conn, poker)["time"] == T(19, 30)
-# accepting a suggestion: only the organizer or an admin
-run(bot.accept_when(tap(f"w:{poker}:20261218:-", 7, "Ами"), ctx))
-assert answers[-1].startswith("Принять может") and bot.get_meet(conn, poker)["date"] != D(2026, 12, 18)
-run(bot.accept_when(tap(f"w:{poker}:20261218:-", 5, "Бота"), ctx))
+# accepting a suggestion: only the organizer or an admin, only under the suggestion in the group
+soon = dt.datetime.now(TZ).date() + dt.timedelta(days=9)  # handlers use the real today
+accept = f"w:{poker}:{soon:%Y%m%d}:-"
+run(bot.accept_when(tap(accept, 7, "Ами", GROUP, 322), ctx))
+assert answers[-1].startswith("Принять может") and bot.get_meet(conn, poker)["date"] != soon
+run(bot.accept_when(tap(accept, 5, "Бота"), ctx))  # tapped outside the meetup's group
+assert answers[-1] == bot.STALE and bot.get_meet(conn, poker)["date"] != soon
+run(bot.accept_when(tap(f"w:{poker}:20261399:-", 5, "Бота", GROUP, 322), ctx))  # forged, not a date
+assert answers[-1] == bot.STALE
+past = dt.datetime.now(TZ).date() - dt.timedelta(days=1)
+run(bot.accept_when(tap(f"w:{poker}:{past:%Y%m%d}:-", 5, "Бота", GROUP, 322), ctx))
+assert answers[-1] == "Этот день уже прошёл." and bot.get_meet(conn, poker)["date"] != past
+run(bot.accept_when(tap(accept, 5, "Бота", GROUP, 322), ctx))
 meet = bot.get_meet(conn, poker)
 assert (
-    meet["date"] == D(2026, 12, 18)
+    meet["date"] == soon
     and meet["time"] == T(19, 30)
-    and answers[-1][1] == "✅ Принято: Пт, 18 декабря, 19:30"
+    and answers[-1][1] == f"✅ Принято: {bot.human_date(soon)}, 19:30"
 )
 assert bot.when_code(D(2026, 12, 18), None) == ("20261218", "-")
 # a reply to someone else's message is not about a card; a mention in reply to a card makes no new meetup
@@ -635,12 +687,93 @@ try:
 finally:
     bot.dt = real_dt
 
+# --- pinning: only for those who could pin themselves -----------------------
+PIN_CHAT = -100777
+pin_ctx = NS(bot=fake_bot, args=["Пины"])
+
+
+def pin_update(user_id, sender_chat=None):
+    u, replies = group_update(user_id, "Пин", sender_chat=sender_chat)
+    u.effective_chat = NS(id=PIN_CHAT, type="supergroup")
+    return u
+
+
+fake_bot.pins.clear()
+run(bot.meet_cmd(pin_update(31), pin_ctx))  # a member, members may not pin: posted, not pinned
+assert fake_bot.pins == [] and newest()["chat_id"] == PIN_CHAT
+fake_bot.admins.add(32)
+run(bot.meet_cmd(pin_update(32), pin_ctx))  # an admin: pinned
+run(bot.meet_cmd(pin_update(1087968824, NS(id=PIN_CHAT, title="Пины")), pin_ctx))  # an anonymous admin: pinned
+assert len(fake_bot.pins) == 2
+fake_bot.members_may_pin = True
+run(bot.meet_cmd(pin_update(31), pin_ctx))  # members may pin here: pinned
+assert len(fake_bot.pins) == 3
+fake_bot.members_may_pin = False
+
+# --- limits: starting meetups too fast, too many active in a chat ------------
+bot.CREATE_LIMIT = 5
+assert [bot.start_attempts(1, 2, now=t) for t in range(8)] == [1, 2, 3, 4, 5, 6, 7, 7]  # a flood isn't stored
+assert bot.start_attempts(1, 2, now=bot.CREATE_WINDOW + 10) == 1  # the window has passed
+assert bot.start_attempts(1, 3, now=6) == 1  # per person
+bot._started.clear()
+FLOOD_CHAT = -100888
+flood = []
+for _ in range(7):
+    u, replies = group_update(41, "Флуд")
+    u.effective_chat = NS(id=FLOOD_CHAT, type="supergroup")
+    run(bot.meet_cmd(u, NS(bot=fake_bot, args=["Флуд"])))
+    flood.append(replies)
+assert conn.execute("SELECT COUNT(*) FROM meets WHERE chat_id = ?", (FLOOD_CHAT,)).fetchone() == (5,)
+assert flood[5] == [bot.TOO_FAST] and flood[6] == []  # told once, then dropped silently
+bot.CREATE_LIMIT = 1000
+for i in range(bot.MAX_ACTIVE - 5):
+    bot.create_meet(conn, FLOOD_CHAT, f"Встреча {i}", 41, "Флуд")
+u, replies = group_update(42, "Ещё")
+u.effective_chat = NS(id=FLOOD_CHAT, type="supergroup")
+run(bot.meet_cmd(u, NS(bot=fake_bot, args=["Лишняя"])))
+assert replies == [bot.TOO_MANY.format(n=bot.MAX_ACTIVE)]
+assert conn.execute("SELECT COUNT(*) FROM meets WHERE chat_id = ?", (FLOOD_CHAT,)).fetchone() == (bot.MAX_ACTIVE,)
+# /meets lists at most MAX_ACTIVE, so the answer fits one message
+for i in range(3):
+    bot.create_meet(conn, FLOOD_CHAT, f"Старая {i}", 41, "Флуд")
+listing = bot.upcoming_text(conn, FLOOD_CHAT)
+assert listing.count("• ") == bot.MAX_ACTIVE and listing.endswith("…и ещё 3")
+
+# --- forged ids and deep links don't crash handlers -------------------------
+u, replies = private_update(ORG)
+run(bot.help_cmd(u, NS(bot=fake_bot, args=["m²"])))  # not an ASCII number: the welcome
+assert replies == [bot.PRIVATE_HELP]
+
+
+# --- errors: logged without the update's text, a tapped button is answered ----
+class Boom(Exception):
+    pass
+
+
+run(bot.on_error(NS(update_id=1, callback_query=tap("r:1:go", 5, "Бота").callback_query), NS(error=Boom("x"))))
+assert answers[-1] == "Что-то пошло не так. Попробуйте ещё раз."
+before = len(answers)
+run(bot.on_error(None, NS(error=bot.NetworkError("timed out"))))  # transient: a warning, nothing to answer
+assert len(answers) == before
+
+# --- sentry: no bot token, request bodies or local variables leave -----------
+TOKEN = "123456789:AAFakeTokenFakeTokenFakeTokenFake_-x"
+crumb = {"type": "http", "data": {"url": f"https://api.telegram.org/bot{TOKEN}/sendMessage"}}
+assert TOKEN not in str(bot.scrub(crumb)) and "bot[token]/sendMessage" in str(bot.scrub(crumb))
+assert bot.scrub({"a": [f"x {TOKEN}", 1, None], "b": (TOKEN,)}) == {"a": ["x [token]", 1, None], "b": ["[token]"]}
+
 # --- sentry is off unless SENTRY_DSN is set -----------------------------------
 os.environ.pop("SENTRY_DSN", None)
 assert bot.init_sentry() is False
 os.environ["SENTRY_DSN"] = "https://key@o0.ingest.sentry.io/1"
 assert bot.init_sentry() is True
 os.environ.pop("SENTRY_DSN")
+client = bot.sentry_sdk.get_client()
+assert "httpx" not in client.integrations and "logging" in client.integrations
+assert client.options["data_collection"]["stack_frame_variables"] is False
+assert (
+    client.options["data_collection"]["http_bodies"] == [] and client.options["data_collection"]["user_info"] is False
+)
 
 print("ok")
 
