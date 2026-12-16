@@ -12,9 +12,14 @@ import logging
 import os
 import re
 import sqlite3
+from collections import defaultdict, deque
+from time import monotonic
+from urllib.parse import urlsplit
 from zoneinfo import ZoneInfo
 
 import sentry_sdk
+from sentry_sdk.integrations.httpx import HttpxIntegration
+from sentry_sdk.integrations.logging import LoggingIntegration
 from telegram import (
     BotCommand,
     BotCommandScopeAllGroupChats,
@@ -25,7 +30,7 @@ from telegram import (
     Update,
 )
 from telegram.constants import ChatMemberStatus, ChatType, ParseMode
-from telegram.error import BadRequest, TelegramError
+from telegram.error import BadRequest, Conflict, NetworkError, TelegramError
 from telegram.ext import (
     Application,
     CallbackQueryHandler,
@@ -45,6 +50,8 @@ VOTE_DAYS = 7
 MAX_TITLE = 80
 MAX_PLACE = 300
 MAX_NOTE = 200
+MAX_ACTIVE = 25  # active meetups per chat: more are refused, /meets lists this many
+CREATE_LIMIT, CREATE_WINDOW = 5, 600  # meetups one person may start in a chat per 10 minutes
 
 NO_PREVIEW = LinkPreviewOptions(is_disabled=True)
 
@@ -98,7 +105,7 @@ GROUP_HELP = (
     "/meets@{bot} — ближайшие встречи.\n\n"
     "💡 Если в группе несколько ботов, Telegram может отдать команду без @{bot} не мне. "
     "Сделайте меня админом и включите только право «Закреплять сообщения»: тогда сработает и простой /meet, "
-    "а карточки я буду закреплять.\n\n"
+    "а карточки я буду закреплять: от админов всегда, от участников — если в группе им можно закреплять.\n\n"
     "🔒 Переписку я не читаю: вижу только команды, сообщения, где меня отметили или ответили мне, и нажатия кнопок."
 )
 REPLY_HINT = (
@@ -109,6 +116,13 @@ PRIVATE_HELP = (
     "📅 Я помогаю собраться компанией: время, место, бронь и кто идёт — в одной карточке в группе.\n\n"
     "Добавьте меня в группу и напишите там /meet Шашлыки."
 )
+TOO_MANY = (
+    "В чате уже {n} активных встреч, новую не создаю. "
+    "Отмените лишние: /meets → карточка → «✏️ Изменить» → «🚫 Отменить»."
+)
+TOO_FAST = "Слишком много встреч подряд. Попробуйте через несколько минут."
+PRIVATE_ONLY = "Меню изменения работает в личке со мной: нажмите «✏️ Изменить» под карточкой."
+STALE = "Эта встреча уже закрыта."
 NOT_ALLOWED = (
     "Менять встречу может организатор или админ группы.\n\n"
     "Если вы админ и пишете анонимно, Telegram скрывает это от меня: сделайте меня админом группы "
@@ -150,7 +164,7 @@ def human_date(date: dt.date) -> str:
 def safe_date(year: int, month: int, day: int) -> dt.date | None:
     try:
         return dt.date(year, month, day)
-    except ValueError:
+    except (ValueError, OverflowError):  # "31 февраля", "99999999999 декабря"
         return None
 
 
@@ -262,8 +276,11 @@ def place_html(place: str | None) -> str:
     m = re.search(r"https?://\S+", place)
     if not m:
         return esc(place)
+    host = urlsplit(m[0]).hostname
+    if not host:
+        return esc(place)
     label = place.replace(m[0], "").strip(" ,—-") or "на карте"
-    return f'<a href="{esc(m[0])}">{esc(label)}</a>'
+    return f'<a href="{esc(m[0])}">{esc(label)}</a> ({esc(host)})'  # the site is visible, not hidden behind a label
 
 
 def mention(user_id: int, name: str) -> str:
@@ -559,14 +576,20 @@ def upcoming_text(conn: sqlite3.Connection, chat_id: int) -> str:
     if not rows:
         return "Встреч пока нет. Создайте: /meet Шашлыки"
     lines = ["📅 Ближайшие встречи", ""]
-    for (meet_id,) in rows:
+    for (meet_id,) in rows[:MAX_ACTIVE]:  # a Telegram message holds 4096 characters
         meet = get_meet(conn, meet_id)
         going = len(rsvps(conn, meet_id)[GO])
         title = esc(meet["title"])
         if meet["message_id"] and str(chat_id).startswith("-100"):
             title = f'<a href="https://t.me/c/{str(chat_id)[4:]}/{meet["message_id"]}">{title}</a>'
         lines.append(f"• {title} — {when_text(meet['date'], meet['time'], bool(meet['poll_id']))}, идут: {going}")
+    if len(rows) > MAX_ACTIVE:
+        lines.append(f"…и ещё {len(rows) - MAX_ACTIVE}")
     return "\n".join(lines)
+
+
+def active_count(conn: sqlite3.Connection, chat_id: int) -> int:
+    return conn.execute("SELECT COUNT(*) FROM meets WHERE chat_id = ? AND status = 'active'", (chat_id,)).fetchone()[0]
 
 
 # --- telegram ------------------------------------------------------------------
@@ -635,14 +658,74 @@ async def can_edit(bot, meet: dict, user_id: int) -> bool:
     return user_id == meet["organizer_id"] or await is_admin(bot, meet["chat_id"], user_id)
 
 
+# A custom Telegram client can send any callback data from any message of the bot it can see, so a button's
+# meet id is trusted only together with where the button was tapped.
+
+
+def on_card(query, meet: dict) -> bool:
+    """The button was tapped under this meetup's own card."""
+    message = query.message
+    return message is not None and message.chat.id == meet["chat_id"] and message.message_id == meet["message_id"]
+
+
+def in_private(query) -> bool:
+    """Edit menus live only in the private chat with the bot."""
+    return query.message is not None and query.message.chat.type == ChatType.PRIVATE
+
+
+async def may_pin(bot, chat_id: int, user_id: int) -> bool:
+    """The bot pins a card only for someone who could pin it themselves: an admin, or anyone where members may pin."""
+    if user_id == chat_id or await is_admin(bot, chat_id, user_id):  # chat_id: an anonymous admin
+        return True
+    try:
+        chat = await bot.get_chat(chat_id)
+    except TelegramError:
+        return False
+    return bool(chat.permissions and chat.permissions.can_pin_messages)
+
+
+_started: dict[tuple[int, int], deque] = defaultdict(deque)
+
+
+def start_attempts(chat_id: int, user_id: int, now: float | None = None) -> int:
+    """Count an attempt to start a meetup; returns how many this person made here in the last CREATE_WINDOW seconds,
+    this one included. Refused ones count too, so a flood stays refused; only CREATE_LIMIT + 2 are kept, enough to tell
+    the first refusal (CREATE_LIMIT + 1) from the rest."""
+    now = monotonic() if now is None else now
+    stamps = _started[(chat_id, user_id)]
+    while stamps and now - stamps[0] > CREATE_WINDOW:
+        stamps.popleft()
+    if len(stamps) <= CREATE_LIMIT + 1:
+        stamps.append(now)
+    return len(stamps)
+
+
+async def may_create(update: Update) -> bool:
+    """A new meetup is refused when its requester starts them too fast, or the chat has MAX_ACTIVE already."""
+    message, chat_id = update.effective_message, update.effective_chat.id
+    attempts = start_attempts(chat_id, author(update)[0])
+    if attempts > CREATE_LIMIT:
+        if attempts == CREATE_LIMIT + 1:  # said once; the rest of a flood is dropped silently
+            await message.reply_text(TOO_FAST)
+        ignored(update, "too many meetups started in a row")
+        return False
+    with db() as conn:
+        full = active_count(conn, chat_id) >= MAX_ACTIVE
+    if full:
+        await message.reply_text(TOO_MANY.format(n=MAX_ACTIVE))
+        ignored(update, "too many active meetups in the chat")
+        return False
+    return True
+
+
 async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if is_group(update):
         if not context.args:
             await update.effective_message.reply_text(GROUP_HELP.format(bot=context.bot.username))
         return
     arg = context.args[0] if context.args else ""
-    if arg.startswith("m") and arg[1:].isdigit():
-        await open_editor(update, context, int(arg[1:]))
+    if m := re.fullmatch(r"m([0-9]{1,18})", arg):
+        await open_editor(update, context, int(m[1]))
         return
     add = InlineKeyboardMarkup(
         [[InlineKeyboardButton("➕ Добавить в группу", url=f"https://t.me/{context.bot.username}?startgroup=add")]]
@@ -658,8 +741,9 @@ async def post_meet(
     when: tuple[dt.date | None, dt.time | None] | None = None,
     reply_to: int | None = None,
     via: str = "command",
+    requester: int | None = None,
 ) -> int:
-    """Create a meetup, post its card (under the message it came from) and pin it."""
+    """Create a meetup, post its card (under the message it came from) and pin it if the requester may pin."""
     organizer_id, organizer_name = organizer
     with db() as conn:
         meet_id = create_meet(conn, chat_id, title, organizer_id, organizer_name)
@@ -679,12 +763,13 @@ async def post_meet(
     )
     with db() as conn:
         conn.execute("UPDATE meets SET message_id = ? WHERE id = ?", (message.message_id, meet_id))
-    pinned = True
-    try:
-        await context.bot.pin_chat_message(chat_id, message.message_id, disable_notification=True)
-    except TelegramError as e:
-        pinned = False
-        log.info("pin failed: chat=%s meet=%s: %s", chat_id, meet_id, e)
+    pinned = requester is not None and await may_pin(context.bot, chat_id, requester)
+    if pinned:
+        try:
+            await context.bot.pin_chat_message(chat_id, message.message_id, disable_notification=True)
+        except TelegramError as e:
+            pinned = False
+            log.info("pin failed: chat=%s meet=%s: %s", chat_id, meet_id, e)
     log.info(
         "meet created: id=%s chat=%s via=%s organizer=%s pinned=%s dated=%s",
         meet_id,
@@ -713,6 +798,8 @@ async def meet_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not is_group(update):
         await update.effective_message.reply_text("Встречу создают в группе: напишите там /meet Шашлыки")
         return
+    if not await may_create(update):
+        return
     message = update.effective_message
     original = message.reply_to_message
     source = (original.text or original.caption) if original else None
@@ -725,6 +812,7 @@ async def meet_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         when,
         original.message_id if source else None,
         "command",
+        author(update)[0],
     )
 
 
@@ -748,8 +836,12 @@ async def on_mention(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         await message.reply_text(MENTION_HINT.format(bot=context.bot.username))
         ignored(update, "mention without a title: hint sent")
         return
+    if not await may_create(update):
+        return
     reply_to = original.message_id if source else message.message_id
-    await post_meet(context, update.effective_chat.id, title, initiator(update), when, reply_to, "mention")
+    await post_meet(
+        context, update.effective_chat.id, title, initiator(update), when, reply_to, "mention", author(update)[0]
+    )
 
 
 async def meets_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -767,8 +859,8 @@ async def rsvp_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     user = query.from_user
     with db() as conn:
         meet = get_meet(conn, int(meet_id))
-        if not meet or meet["status"] != "active" or status not in RSVP_LABELS:
-            await query.answer("Эта встреча уже закрыта.")
+        if not meet or meet["status"] != "active" or status not in RSVP_LABELS or not on_card(query, meet):
+            await query.answer(STALE)
             return
         new = set_rsvp(conn, meet["id"], user.id, user.full_name, status)
     await query.answer(f"Отметил: {RSVP_LABELS[new]}" if new else "Убрал отметку")
@@ -781,7 +873,7 @@ async def open_editor(update: Update, context: ContextTypes.DEFAULT_TYPE, meet_i
         meet = get_meet(conn, meet_id)
         conn.execute("DELETE FROM editing WHERE user_id = ?", (user.id,))
     if not meet or meet["status"] != "active":
-        await update.effective_message.reply_text("Эта встреча уже закрыта.")
+        await update.effective_message.reply_text(STALE)
         return
     if not await can_edit(context.bot, meet, user.id):
         await update.effective_message.reply_text(NOT_ALLOWED)
@@ -797,7 +889,10 @@ async def edit_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     with db() as conn:
         meet = get_meet(conn, int(meet_id))
     if not meet or meet["status"] != "active":
-        await query.answer("Эта встреча уже закрыта.", show_alert=True)
+        await query.answer(STALE, show_alert=True)
+        return
+    if not in_private(query):
+        await query.answer(PRIVATE_ONLY, show_alert=True)
         return
     if not await can_edit(context.bot, meet, user.id):
         await query.answer(NOT_ALLOWED, show_alert=True)
@@ -877,9 +972,11 @@ async def edit_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
                 is_anonymous=False,
                 allows_multiple_answers=True,
                 reply_to_message_id=meet["message_id"],
+                protect_content=True,  # a forwarded poll is the same poll: votes from other chats would count
             )
         except TelegramError as e:
-            await query.answer(f"Не получилось создать опрос: {e}", show_alert=True)
+            log.warning("poll failed: meet=%s: %s", mid, e)
+            await query.answer("Не получилось создать опрос в группе. Попробуйте позже.", show_alert=True)
             return
         with db() as conn:
             conn.execute(
@@ -984,10 +1081,18 @@ async def back_or_edit(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     with db() as conn:
         conn.execute("DELETE FROM editing WHERE user_id = ?", (query.from_user.id,))
         meet = get_meet(conn, int(meet_id))
+    if not meet or meet["status"] != "active":
+        await query.answer()
+        return
+    if not in_private(query):
+        await query.answer(PRIVATE_ONLY, show_alert=True)
+        return
+    if not await can_edit(context.bot, meet, query.from_user.id):
+        await query.answer(NOT_ALLOWED, show_alert=True)
+        return
     await query.answer()
-    if meet and meet["status"] == "active":
-        text, markup = edit_menu(meet)
-        await query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=markup)
+    text, markup = edit_menu(meet)
+    await query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=markup)
 
 
 def meet_by_card(conn: sqlite3.Connection, chat_id: int, message_id: int) -> dict | None:
@@ -1013,7 +1118,11 @@ async def reply_to_bot(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         await message.reply_text(REPLY_HINT.format(bot=context.bot.username))
         ignored(update, "reply to my message without a title: hint sent")
         return
-    await post_meet(context, update.effective_chat.id, title, initiator(update), when, message.message_id, "reply")
+    if not await may_create(update):
+        return
+    await post_meet(
+        context, update.effective_chat.id, title, initiator(update), when, message.message_id, "reply", who[0]
+    )
 
 
 async def on_card_reply(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1073,14 +1182,22 @@ async def accept_when(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     _, meet_id, day_code, time_code = query.data.split(":")
     with db() as conn:
         meet = get_meet(conn, int(meet_id))
-    if not meet or meet["status"] != "active":
-        await query.answer("Эта встреча уже закрыта.", show_alert=True)
+    message = query.message
+    if not meet or meet["status"] != "active" or message is None or message.chat.id != meet["chat_id"]:
+        await query.answer(STALE, show_alert=True)
         return
     if not await can_edit(context.bot, meet, query.from_user.id):
         await query.answer("Принять может организатор или админ группы.", show_alert=True)
         return
-    date = dt.datetime.strptime(day_code, "%Y%m%d").date() if day_code != "-" else None
-    time = dt.datetime.strptime(time_code, "%H%M").time() if time_code != "-" else None
+    try:
+        date = dt.datetime.strptime(day_code, "%Y%m%d").date() if day_code != "-" else None
+        time = dt.datetime.strptime(time_code, "%H%M").time() if time_code != "-" else None
+    except ValueError:
+        await query.answer(STALE, show_alert=True)
+        return
+    if date and date < dt.datetime.now(TZ).date():
+        await query.answer("Этот день уже прошёл.", show_alert=True)
+        return
     with db() as conn:
         set_when(conn, meet["id"], date, time)
         meet = get_meet(conn, meet["id"])
@@ -1097,7 +1214,10 @@ async def organizer_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     with db() as conn:
         meet = get_meet(conn, int(meet_id))
     if not meet or meet["status"] != "active":
-        await query.answer("Эта встреча уже закрыта.", show_alert=True)
+        await query.answer(STALE, show_alert=True)
+        return
+    if not in_private(query):
+        await query.answer(PRIVATE_ONLY, show_alert=True)
         return
     if not await can_edit(context.bot, meet, user.id):
         await query.answer(NOT_ALLOWED, show_alert=True)
@@ -1186,12 +1306,52 @@ async def post_init(app: Application) -> None:
     await app.bot.set_my_commands([BotCommand("start", "Что я умею")], scope=BotCommandScopeAllPrivateChats())
 
 
+async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """A handler or job failed: log it (ids only, no message text) so it reaches Sentry; don't leave a button spinning."""
+    update_id = getattr(update, "update_id", None)
+    if isinstance(context.error, NetworkError | Conflict):  # polling retries these by itself (Conflict: a deploy)
+        log.warning("update %s: %s: %s", update_id, type(context.error).__name__, context.error)
+        return
+    log.error("update %s failed", update_id, exc_info=context.error)
+    query = getattr(update, "callback_query", None)
+    if query is not None:
+        with contextlib.suppress(TelegramError):
+            await query.answer("Что-то пошло не так. Попробуйте ещё раз.")
+
+
+TOKEN_RE = re.compile(r"[0-9]{5,}:[A-Za-z0-9_-]{30,}")  # a bot token, also inside .../bot<TOKEN>/sendMessage
+
+
+def scrub(value):
+    """Mask bot tokens anywhere in an event or breadcrumb."""
+    if isinstance(value, str):
+        return TOKEN_RE.sub("[token]", value)
+    if isinstance(value, dict):
+        return {k: scrub(v) for k, v in value.items()}
+    if isinstance(value, list | tuple):
+        return [scrub(v) for v in value]
+    return value
+
+
 def init_sentry() -> bool:
-    """Error reporting is on only when SENTRY_DSN is set; log errors reach Sentry through its logging integration."""
+    """Error reporting is on only when SENTRY_DSN is set; log errors (on_error) reach Sentry as events.
+
+    Nothing private leaves: the httpx integration is off (its breadcrumbs carry api.telegram.org/bot<TOKEN>/... URLs
+    and request bodies with message texts), stack frame variables and user info aren't collected, tokens are masked.
+    """
     dsn = os.environ.get("SENTRY_DSN", "").strip()
     if not dsn:
         return False
-    sentry_sdk.init(dsn=dsn)
+    sentry_sdk.init(
+        dsn=dsn,
+        disabled_integrations=[HttpxIntegration()],
+        # errors become events, the rest are breadcrumbs; no Sentry Logs (they'd carry every log line)
+        integrations=[LoggingIntegration(level=None, event_level=logging.ERROR)],
+        data_collection={"user_info": False, "http_bodies": [], "stack_frame_variables": False},
+        before_send=lambda event, hint: scrub(event),
+        before_breadcrumb=lambda crumb, hint: scrub(crumb),
+        before_send_log=lambda record, hint: scrub(record),
+    )
     return True
 
 
@@ -1202,10 +1362,12 @@ def main() -> None:
     app.add_handler(CommandHandler(["start", "help"], help_cmd))
     app.add_handler(CommandHandler("meet", meet_cmd))
     app.add_handler(CommandHandler("meets", meets_cmd))
-    app.add_handler(CallbackQueryHandler(rsvp_button, pattern=r"^r:\d+:\w+$"))
-    app.add_handler(CallbackQueryHandler(back_or_edit, pattern=r"^e:\d+:[\w?]+$"))
-    app.add_handler(CallbackQueryHandler(organizer_button, pattern=r"^o:\d+:-?\d+$"))
-    app.add_handler(CallbackQueryHandler(accept_when, pattern=r"^w:\d+:(\d{8}|-):(\d{4}|-)$"))
+    app.add_error_handler(on_error)
+    # ids fit SQLite's 64-bit integers; ASCII digits only
+    app.add_handler(CallbackQueryHandler(rsvp_button, pattern=r"^r:[0-9]{1,18}:[a-z]+$"))
+    app.add_handler(CallbackQueryHandler(back_or_edit, pattern=r"^e:[0-9]{1,18}:[a-z?]+$"))
+    app.add_handler(CallbackQueryHandler(organizer_button, pattern=r"^o:[0-9]{1,18}:-?[0-9]{1,18}$"))
+    app.add_handler(CallbackQueryHandler(accept_when, pattern=r"^w:[0-9]{1,18}:([0-9]{8}|-):([0-9]{4}|-)$"))
     # replies to a card are looked at separately (group 1), so a reply that also mentions the bot reaches both
     app.add_handler(
         MessageHandler(filters.ChatType.GROUPS & filters.REPLY & filters.TEXT & ~filters.COMMAND, on_card_reply),
