@@ -5,6 +5,7 @@ private chat with the bot, so the group isn't flooded with questions. The bot ne
 it only sees its commands, button taps and poll votes.
 """
 
+import asyncio
 import contextlib
 import datetime as dt
 import html
@@ -12,6 +13,8 @@ import logging
 import os
 import re
 import sqlite3
+import urllib.error
+import urllib.request
 from collections import defaultdict, deque
 from time import monotonic
 from urllib.parse import urlsplit
@@ -50,6 +53,8 @@ VOTE_DAYS = 7
 MAX_TITLE = 80
 MAX_PLACE = 300
 MAX_NOTE = 200
+MAX_CHOICES = 8  # meetups offered as buttons when a place has no card to go to
+MAX_OFFERS = 50  # pending place suggestions kept per chat; older ones are dropped
 MAX_ACTIVE = 25  # active meetups per chat: more are refused, /meets lists this many
 CREATE_LIMIT, CREATE_WINDOW = 5, 600  # meetups one person may start in a chat per 10 minutes
 
@@ -100,6 +105,9 @@ GROUP_HELP = (
     "• ответом на это сообщение: просто напишите, например, «Шашлыки в субботу 18:00»\n\n"
     "В чате появится карточка: кто организатор, когда, где, есть ли бронь и кто идёт. "
     "Каждый отмечается кнопками ✅ Иду / 🤔 Может / ❌ Не иду.\n\n"
+    "Время и место можно написать ответом на карточку: ссылкой из 2GIS, адресом или геолокацией "
+    "(организатор и админы записывают сразу, от остальных — предложение с кнопкой «Принять»). "
+    "Если в чате одна встреча, подойдёт и «@{bot} Место <ссылка>».\n\n"
     "Организатор заполняет время и место в личке со мной (кнопка «✏️ Изменить»), "
     "может запустить голосование за день. Накануне в 19:00 и за 2 часа до встречи я напомню тем, кто идёт.\n\n"
     "/meets@{bot} — ближайшие встречи.\n\n"
@@ -270,6 +278,21 @@ def when_text(date: dt.date | None, time: dt.time | None, voting: bool) -> str:
     return "пока не назначено"
 
 
+SERVICE_HOSTS = (  # known map services: the link's host is verified, so the service name is shown instead of it
+    (re.compile(r"(^|\.)2gis\.[a-z]+$"), "2GIS", False),
+    (re.compile(r"(^|\.)yandex\.[a-z.]+$"), "Яндекс Карты", True),
+    (re.compile(r"(^|\.)(google\.[a-z.]+|maps\.app\.goo\.gl)$"), "Google Maps", True),
+)  # (host, name, "map" must be in the link: yandex.ru and google.com are more than maps)
+
+
+def map_service(url: str) -> str | None:
+    host = (urlsplit(url).hostname or "").lower()
+    for pattern, name, needs_map in SERVICE_HOSTS:
+        if pattern.search(host) and (not needs_map or "map" in url.lower()):
+            return name
+    return None
+
+
 def place_html(place: str | None) -> str:
     if not place:
         return "пока не выбрано"
@@ -279,8 +302,120 @@ def place_html(place: str | None) -> str:
     host = urlsplit(m[0]).hostname
     if not host:
         return esc(place)
-    label = place.replace(m[0], "").strip(" ,—-") or "на карте"
-    return f'<a href="{esc(m[0])}">{esc(label)}</a> ({esc(host)})'  # the site is visible, not hidden behind a label
+    label = place.replace(m[0], "").strip(" ,—-")
+    service = map_service(m[0])
+    if service:
+        return (
+            f'<a href="{esc(m[0])}">{esc(label)}</a> ({service})'
+            if label
+            else (f'<a href="{esc(m[0])}">открыть в {service}</a>')
+        )
+    return f'<a href="{esc(m[0])}">{esc(label or "на карте")}</a> ({esc(host)})'  # the site is visible, not hidden
+
+
+# A bare 2GIS link gets the venue's name from the page title, once, when the place is saved. Only 2GIS hosts are ever
+# fetched, also after redirects (go.2gis.com is a short link): the bot must not become a way to reach other servers.
+TITLE_TIMEOUT, TITLE_MAX_BYTES = 3, 256 * 1024
+TITLE_RE = re.compile(r"<title[^>]*>(.*?)</title>", re.IGNORECASE | re.DOTALL)
+TWOGIS_HOST = re.compile(r"(^|\.)2gis\.[a-z]+$")
+
+
+def is_2gis_url(url: str) -> bool:
+    parts = urlsplit(url)
+    return parts.scheme == "https" and bool(parts.hostname and TWOGIS_HOST.search(parts.hostname.lower()))
+
+
+def title_name(page: str) -> str | None:
+    """ "Пинта, паб, улица Абая, 1, Алматы — 2ГИС" -> "Пинта"."""
+    m = TITLE_RE.search(page)
+    if not m:
+        return None
+    title = re.sub(r"[\x00-\x1f\x7f]", " ", html.unescape(m[1])).strip()
+    title = re.split(r"\s[—–|-]\s", title)[0]
+    name = title.split(",")[0].strip()
+    if not name or len(name) > 60 or re.search(r"2\s?(gis|ги[сc])|https?:|<|>", name, re.IGNORECASE):
+        return None
+    return name
+
+
+class _TwoGisOnly(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not is_2gis_url(newurl):
+            raise urllib.error.HTTPError(newurl, code, "redirect leaves 2GIS", headers, fp)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def fetch_2gis_title(url: str) -> str | None:
+    """The venue name behind a 2GIS link, or None on any trouble."""
+    try:
+        opener = urllib.request.build_opener(_TwoGisOnly)
+        request = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (compatible; meet-bot)"})
+        with opener.open(request, timeout=TITLE_TIMEOUT) as response:
+            if not is_2gis_url(response.geturl()):
+                return None
+            return title_name(response.read(TITLE_MAX_BYTES).decode("utf-8", "replace"))
+    except Exception as e:  # noqa: BLE001 - a name is a nicety: the link alone is a fine place
+        log.info("2gis name not resolved: %s", type(e).__name__)
+        return None
+
+
+async def named_place(place: str) -> str:
+    """A place that is just a 2GIS link becomes "<name> <link>"; everything else stays as typed."""
+    place = place.strip()
+    if not URL_RE.fullmatch(place) or map_service(place) != "2GIS" or not is_2gis_url(place):
+        return place
+    try:
+        name = await asyncio.wait_for(asyncio.to_thread(fetch_2gis_title, place), TITLE_TIMEOUT * 2)
+    except Exception:  # noqa: BLE001
+        return place
+    return f"{name} {place}"[:MAX_PLACE] if name and len(place) + len(name) < MAX_PLACE else place
+
+
+PLACE_PREFIX = re.compile(r"^\s*(?:📍|место(?!\w))\s*[:\-—]?\s*", re.IGNORECASE)
+URL_RE = re.compile(r"https?://\S+")
+MAP_HOST = re.compile(
+    r"(^|\.)(2gis\.[a-z]+|go\.2gis\.com|ya\.cc|maps\.app\.goo\.gl|g\.page|waze\.com|openstreetmap\.org|maps\.apple\.com)$"
+)
+MAP_SITE = re.compile(r"(^|\.)(yandex|google)\.[a-z.]+$")  # these count as a map only with "map" in the link
+STREET = re.compile(
+    r"(?<!\w)(?:ул|улица|пр|пр-т|просп|проспект|мкр|микрорайон|бульвар|б-р|пер|переулок|наб|набережная|шоссе|пл|площадь)"
+    r"(?!\w)\.?",
+    re.IGNORECASE,
+)
+
+
+def geo_place(location) -> str:
+    return f"Точка на карте https://2gis.kz/geo/{location.longitude},{location.latitude}"
+
+
+def is_map_link(url: str) -> bool:
+    host = (urlsplit(url).hostname or "").lower()
+    return bool(MAP_HOST.search(host) or (MAP_SITE.search(host) and "map" in url.lower()))
+
+
+def place_of(message, bot_username: str = "") -> str | None:
+    """A place named in a message: a venue or shared location, a map link, "Место ..."/"📍 ..." or an address."""
+    venue = getattr(message, "venue", None)
+    if venue:
+        geo = geo_place(venue.location).removeprefix("Точка на карте ")
+        label = ", ".join(x for x in (venue.title, venue.address) if x)
+        return f"{label[: MAX_PLACE - len(geo) - 1]} {geo}".strip()
+    location = getattr(message, "location", None)
+    if location:
+        return geo_place(location)
+    text = message.text or message.caption or ""
+    if bot_username:
+        text = re.sub(re.escape(f"@{bot_username}"), "", text, flags=re.IGNORECASE)
+    text = text.strip()
+    prefixed = PLACE_PREFIX.match(text)
+    if prefixed:
+        return text[prefixed.end() :].strip()[:MAX_PLACE] or None
+    urls = URL_RE.findall(text)
+    if any(is_map_link(u) for u in urls):
+        return text[:MAX_PLACE]
+    if not urls and STREET.search(text) and re.search(r"\d", text) and len(text) <= 150:
+        return text[:MAX_PLACE]
+    return None
 
 
 def mention(user_id: int, name: str) -> str:
@@ -316,6 +451,11 @@ def connect() -> sqlite3.Connection:
             PRIMARY KEY (poll_id, user_id)
         );
         CREATE TABLE IF NOT EXISTS editing (user_id INTEGER PRIMARY KEY, meet_id INTEGER NOT NULL, field TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS place_offers (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            chat_id INTEGER NOT NULL, meet_id INTEGER, author_id INTEGER NOT NULL, author_name TEXT NOT NULL,
+            place TEXT NOT NULL
+        );
         """
     )
     return conn
@@ -684,15 +824,15 @@ async def may_pin(bot, chat_id: int, user_id: int) -> bool:
     return bool(chat.permissions and chat.permissions.can_pin_messages)
 
 
-_started: dict[tuple[int, int], deque] = defaultdict(deque)
+_started: dict[tuple[int, int, str], deque] = defaultdict(deque)
 
 
-def start_attempts(chat_id: int, user_id: int, now: float | None = None) -> int:
+def start_attempts(chat_id: int, user_id: int, now: float | None = None, kind: str = "meet") -> int:
     """Count an attempt to start a meetup; returns how many this person made here in the last CREATE_WINDOW seconds,
     this one included. Refused ones count too, so a flood stays refused; only CREATE_LIMIT + 2 are kept, enough to tell
     the first refusal (CREATE_LIMIT + 1) from the rest."""
     now = monotonic() if now is None else now
-    stamps = _started[(chat_id, user_id)]
+    stamps = _started[(chat_id, user_id, kind)]
     while stamps and now - stamps[0] > CREATE_WINDOW:
         stamps.popleft()
     if len(stamps) <= CREATE_LIMIT + 1:
@@ -816,6 +956,107 @@ async def meet_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     )
 
 
+PLACE_HINT = (
+    "Чтобы указать место, ответьте на карточку встречи ссылкой или адресом, "
+    "или напишите: @{bot} Место https://go.2gis.com/... — это работает, когда в чате одна активная встреча."
+)
+NO_MEETS = "Сначала нужна встреча: " + MENTION_HINT[0].lower() + MENTION_HINT[1:]
+WHICH_MEET = "📍 Для какой встречи это место?\n{place}\nИли ответьте им на нужную карточку."
+
+
+async def may_edit(bot, meet: dict, user_id: int) -> bool:
+    """Who may change a card: its organizer, an admin, or the group itself (an anonymous admin writes as the chat)."""
+    return user_id == meet["chat_id"] or await can_edit(bot, meet, user_id)
+
+
+def add_offer(conn: sqlite3.Connection, chat_id: int, meet_id: int | None, who: tuple[int, str], place: str) -> int:
+    offer_id = conn.execute(
+        "INSERT INTO place_offers (chat_id, meet_id, author_id, author_name, place) VALUES (?, ?, ?, ?, ?)",
+        (chat_id, meet_id, who[0], who[1], place[:MAX_PLACE]),
+    ).lastrowid
+    conn.execute(
+        "DELETE FROM place_offers WHERE chat_id = ? AND id NOT IN "
+        "(SELECT id FROM place_offers WHERE chat_id = ? ORDER BY id DESC LIMIT ?)",
+        (chat_id, chat_id, MAX_OFFERS),
+    )
+    return offer_id
+
+
+def get_offer(conn: sqlite3.Connection, offer_id: int) -> dict | None:
+    row = conn.execute(
+        "SELECT id, chat_id, meet_id, author_id, author_name, place FROM place_offers WHERE id = ?", (offer_id,)
+    ).fetchone()
+    return (
+        dict(zip(("id", "chat_id", "meet_id", "author_id", "author_name", "place"), row, strict=True)) if row else None
+    )
+
+
+def suggest_place_text(meet: dict, name: str, place: str) -> str:
+    return (
+        f"💡 {esc(name)} предлагает место: {place_html(place)}.\n"
+        f"Организатор ({esc(meet['organizer_name'])}) может принять."
+    )
+
+
+async def put_place(context, meet: dict, who: tuple[int, str], place: str, say) -> None:
+    """Set the place when who may edit the card, else post a suggestion to accept. say(text, **kw) answers."""
+    fmt = dict(parse_mode=ParseMode.HTML, link_preview_options=NO_PREVIEW)
+    if await may_edit(context.bot, meet, who[0]):
+        place = await named_place(place)
+        with db() as conn:
+            conn.execute("UPDATE meets SET place = ? WHERE id = ?", (place[:MAX_PLACE], meet["id"]))
+        await refresh_card(context, meet["id"])
+        await say(f"📍 Записал место: {place_html(place[:MAX_PLACE])}", **fmt)
+        return
+    if start_attempts(meet["chat_id"], who[0], kind="place") > CREATE_LIMIT:
+        log.info("place suggestion dropped: chat=%s too many in a row", meet["chat_id"])
+        return
+    with db() as conn:
+        offer_id = add_offer(conn, meet["chat_id"], meet["id"], who, place)
+    markup = InlineKeyboardMarkup([[InlineKeyboardButton("✅ Принять", callback_data=f"p:{offer_id}")]])
+    await say(suggest_place_text(meet, who[1], place), reply_markup=markup, **fmt)
+
+
+async def place_by_mention(update: Update, context: ContextTypes.DEFAULT_TYPE, own: str, original) -> None:
+    """ "@bot Место ..." sets the place of the chat's only active meetup, or asks which one; never starts a meetup."""
+    message, chat = update.effective_message, update.effective_chat
+    who = sender_of(message)
+    if not who:
+        ignored(update, "place request from a bot")
+        return
+    place = place_of(message, context.bot.username) or (place_of(original) if original else None)
+    if not place:
+        await message.reply_text(PLACE_HINT.format(bot=context.bot.username))
+        ignored(update, "place request without a place: hint sent")
+        return
+    with db() as conn:
+        rows = conn.execute(
+            "SELECT id FROM meets WHERE chat_id = ? AND status = 'active' ORDER BY id DESC", (chat.id,)
+        ).fetchall()
+        meets = [get_meet(conn, r[0]) for r in rows]
+    log.info("place request: chat=%s active=%s", chat.id, len(meets))
+    if not meets:
+        await message.reply_text(NO_MEETS.format(bot=context.bot.username))
+        return
+    if len(meets) == 1:
+        await put_place(context, meets[0], who, place, message.reply_text)
+        return
+    if start_attempts(chat.id, who[0], kind="place") > CREATE_LIMIT:
+        ignored(update, "too many place requests in a row")
+        return
+    with db() as conn:
+        offer_id = add_offer(conn, chat.id, None, who, place)
+    buttons = [
+        [InlineKeyboardButton(m["title"][:40], callback_data=f"q:{offer_id}:{m['id']}")] for m in meets[:MAX_CHOICES]
+    ]
+    await message.reply_text(
+        WHICH_MEET.format(place=place_html(place)),
+        parse_mode=ParseMode.HTML,
+        link_preview_options=NO_PREVIEW,
+        reply_markup=InlineKeyboardMarkup(buttons),
+    )
+
+
 async def on_mention(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """ "@bot" in a reply to a message about a get-together (or followed by its name) starts a meetup."""
     message = update.effective_message
@@ -830,6 +1071,9 @@ async def on_mention(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         return  # a reply to one of my messages is handled by on_card_reply
     source = (original.text or original.caption) if original else None
     own = re.sub(re.escape(mention_tag), "", text, flags=re.IGNORECASE)
+    if PLACE_PREFIX.match(own):  # "Место ..." is about a place, never the title of a new meetup
+        await place_by_mention(update, context, own, original)
+        return
     log.info("mention: reply=%s, own_text=%s", original is not None, bool(own.strip()))
     title, when = from_chat_talk(own, source, dt.datetime.now(TZ).date())
     if not title:
@@ -1048,10 +1292,11 @@ async def private_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         if field != "place":
             await message.reply_text("Геолокация подходит только для места.")
             return
-        loc = message.location
-        text = f"Точка на карте https://2gis.kz/geo/{loc.longitude},{loc.latitude}"
+        text = geo_place(message.location)
     else:
         text = message.text or ""
+    if field == "place":
+        text = await named_place(text)
     with db() as conn:
         meet = get_meet(conn, meet_id)
         if not meet or meet["status"] != "active" or not await can_edit(context.bot, meet, user.id):
@@ -1126,7 +1371,8 @@ async def reply_to_bot(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 
 
 async def on_card_reply(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """A reply to a meetup card naming a day or time: the organizer's sets it, anyone else's is a suggestion.
+    """A reply to a meetup card naming a day, a time or a place: the organizer's (or an admin's, or the group's)
+    sets it, anyone else's is a suggestion.
 
     A reply to any other message of mine is a meetup request (see reply_to_bot)."""
     message, chat = update.effective_message, update.effective_chat
@@ -1137,6 +1383,9 @@ async def on_card_reply(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     with db() as conn:
         meet = meet_by_card(conn, chat.id, original.message_id)
     if not meet:
+        if not message.text:
+            ignored(update, "location in reply to a message that is not a card")
+            return
         parent = getattr(original, "reply_to_message", None)
         if parent:
             with db() as conn:
@@ -1150,31 +1399,45 @@ async def on_card_reply(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         return
     today = dt.datetime.now(TZ).date()
     when = parse_when(message.text or "", today, strict=False)
-    if not when:
-        ignored(update, "reply to a card without a day or time")
+    place = place_of(message, context.bot.username)
+    if not when and not place:
+        ignored(update, "reply to a card without a day, time or place")
         return
     who = sender_of(message)
     if not who:
         ignored(update, "reply to a card from a bot")
         return
-    is_organizer = who[0] == meet["organizer_id"] or who[0] == chat.id or await is_admin(context.bot, chat.id, who[0])
-    date, time = when
-    if is_organizer:
+    fmt = dict(parse_mode=ParseMode.HTML, link_preview_options=NO_PREVIEW)
+    if await may_edit(context.bot, meet, who[0]):
+        done = []
+        if place:
+            place = await named_place(place)
         with db() as conn:
-            set_when(conn, meet["id"], date, time)
+            if when:
+                set_when(conn, meet["id"], *when)
+            if place:
+                conn.execute("UPDATE meets SET place = ? WHERE id = ?", (place[:MAX_PLACE], meet["id"]))
             meet = get_meet(conn, meet["id"])
         await refresh_card(context, meet["id"])
-        await message.reply_text(f"🕖 Записал: {when_text(meet['date'], meet['time'], False)}")
+        if when:
+            done.append(f"🕖 Записал: {when_text(meet['date'], meet['time'], False)}")
+        if place:
+            done.append(f"📍 Записал место: {place_html(meet['place'])}")
+        await message.reply_text("\n".join(done), **fmt)
         return
-    day_code, time_code = when_code(date, time)
-    shown = when_text(date, time, False) if date else f"в {time:%H:%M}"
-    await message.reply_text(
-        f"💡 {esc(who[1])} предлагает: {shown}.\nОрганизатор ({esc(meet['organizer_name'])}) может принять.",
-        parse_mode=ParseMode.HTML,
-        reply_markup=InlineKeyboardMarkup(
-            [[InlineKeyboardButton("✅ Принять", callback_data=f"w:{meet['id']}:{day_code}:{time_code}")]]
-        ),
-    )
+    if when:
+        date, time = when
+        day_code, time_code = when_code(date, time)
+        shown = when_text(date, time, False) if date else f"в {time:%H:%M}"
+        await message.reply_text(
+            f"💡 {esc(who[1])} предлагает: {shown}.\nОрганизатор ({esc(meet['organizer_name'])}) может принять.",
+            parse_mode=ParseMode.HTML,
+            reply_markup=InlineKeyboardMarkup(
+                [[InlineKeyboardButton("✅ Принять", callback_data=f"w:{meet['id']}:{day_code}:{time_code}")]]
+            ),
+        )
+    if place:
+        await put_place(context, meet, who, place, message.reply_text)
 
 
 async def accept_when(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1205,6 +1468,67 @@ async def accept_when(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     await refresh_card(context, meet["id"])
     with contextlib.suppress(BadRequest):
         await query.edit_message_text(f"✅ Принято: {when_text(meet['date'], meet['time'], False)}")
+
+
+async def accept_place(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    offer_id = int(query.data.split(":")[1])
+    message = query.message
+    with db() as conn:
+        offer = get_offer(conn, offer_id)
+        meet = get_meet(conn, offer["meet_id"]) if offer and offer["meet_id"] else None
+    if not meet or meet["status"] != "active" or message is None or message.chat.id != offer["chat_id"]:
+        await query.answer(STALE, show_alert=True)
+        return
+    if not await can_edit(context.bot, meet, query.from_user.id):
+        await query.answer("Принять может организатор или админ группы.", show_alert=True)
+        return
+    place = await named_place(offer["place"])
+    with db() as conn:
+        conn.execute("UPDATE meets SET place = ? WHERE id = ?", (place, meet["id"]))
+        conn.execute("DELETE FROM place_offers WHERE id = ?", (offer_id,))
+    await query.answer("Принято ✅")
+    await refresh_card(context, meet["id"])
+    with contextlib.suppress(BadRequest):
+        await query.edit_message_text(
+            f"✅ Принято место: {place_html(place)}",
+            parse_mode=ParseMode.HTML,
+            link_preview_options=NO_PREVIEW,
+        )
+
+
+async def choose_meet_for_place(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """A button under "which meetup is this place for?": the author (or an admin) picks one."""
+    query = update.callback_query
+    _, offer_id, meet_id = query.data.split(":")
+    message = query.message
+    with db() as conn:
+        offer = get_offer(conn, int(offer_id))
+        meet = get_meet(conn, int(meet_id))
+    if (
+        not offer
+        or not meet
+        or meet["status"] != "active"
+        or message is None
+        or not (message.chat.id == offer["chat_id"] == meet["chat_id"])
+    ):
+        await query.answer(STALE, show_alert=True)
+        return
+    user = query.from_user
+    if user.id != offer["author_id"] and not await is_admin(context.bot, meet["chat_id"], user.id):
+        await query.answer("Выбрать может тот, кто написал место, или админ.", show_alert=True)
+        return
+    await query.answer()
+    who = (offer["author_id"], offer["author_name"])
+    place = offer["place"]
+    with db() as conn:
+        conn.execute("DELETE FROM place_offers WHERE id = ?", (offer["id"],))
+
+    async def say(text, **kw):
+        with contextlib.suppress(BadRequest):
+            await query.edit_message_text(text, **kw)
+
+    await put_place(context, meet, who, place, say)
 
 
 async def organizer_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1368,9 +1692,14 @@ def main() -> None:
     app.add_handler(CallbackQueryHandler(back_or_edit, pattern=r"^e:[0-9]{1,18}:[a-z?]+$"))
     app.add_handler(CallbackQueryHandler(organizer_button, pattern=r"^o:[0-9]{1,18}:-?[0-9]{1,18}$"))
     app.add_handler(CallbackQueryHandler(accept_when, pattern=r"^w:[0-9]{1,18}:([0-9]{8}|-):([0-9]{4}|-)$"))
+    app.add_handler(CallbackQueryHandler(accept_place, pattern=r"^p:[0-9]{1,18}$"))
+    app.add_handler(CallbackQueryHandler(choose_meet_for_place, pattern=r"^q:[0-9]{1,18}:[0-9]{1,18}$"))
     # replies to a card are looked at separately (group 1), so a reply that also mentions the bot reaches both
     app.add_handler(
-        MessageHandler(filters.ChatType.GROUPS & filters.REPLY & filters.TEXT & ~filters.COMMAND, on_card_reply),
+        MessageHandler(
+            filters.ChatType.GROUPS & filters.REPLY & ((filters.TEXT & ~filters.COMMAND) | filters.LOCATION),
+            on_card_reply,
+        ),
         group=1,
     )
     app.add_handler(PollAnswerHandler(poll_answer))
