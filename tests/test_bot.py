@@ -70,13 +70,50 @@ assert (
 )
 assert bot.when_text(D(2026, 12, 18), T(19, 0), True) == "Пт, 18 декабря, 19:00"
 assert bot.place_html(None) == "пока не выбрано" and bot.place_html("Del Papa <3>") == "Del Papa &lt;3&gt;"
-assert bot.place_html("Del Papa https://2gis.kz/x") == '<a href="https://2gis.kz/x">Del Papa</a> (2gis.kz)'
-assert bot.place_html("https://2gis.kz/x") == '<a href="https://2gis.kz/x">на карте</a> (2gis.kz)'
+assert bot.place_html("Del Papa https://2gis.kz/x") == '<a href="https://2gis.kz/x">Del Papa</a> (2GIS)'
+assert bot.place_html("https://2gis.kz/x") == '<a href="https://2gis.kz/x">открыть в 2GIS</a>'
 # a label can't hide where a link goes
 assert (
     bot.place_html("Ресторан https://evil.example/login")
     == '<a href="https://evil.example/login">Ресторан</a> (evil.example)'
 )
+# known map services show their name, not the host; unknown sites keep the host
+assert bot.place_html("https://go.2gis.com/evxeo") == '<a href="https://go.2gis.com/evxeo">открыть в 2GIS</a>'
+assert bot.place_html("https://2gis.ru/almaty/x") == '<a href="https://2gis.ru/almaty/x">открыть в 2GIS</a>'
+assert (
+    bot.place_html("https://yandex.kz/maps/-/CCU")
+    == '<a href="https://yandex.kz/maps/-/CCU">открыть в Яндекс Карты</a>'
+)
+assert bot.place_html("Кафе https://www.google.com/maps/place/x") == (
+    '<a href="https://www.google.com/maps/place/x">Кафе</a> (Google Maps)'
+)
+assert (
+    bot.place_html("https://maps.app.goo.gl/xyz") == '<a href="https://maps.app.goo.gl/xyz">открыть в Google Maps</a>'
+)
+assert bot.place_html("Пинта https://go.2gis.com/evxeo") == '<a href="https://go.2gis.com/evxeo">Пинта</a> (2GIS)'
+assert bot.place_html("https://example.com/x") == '<a href="https://example.com/x">на карте</a> (example.com)'
+# lookalikes and non-map pages of big sites are not "known services"
+assert bot.place_html("https://2gis.kz.evil.example/x") == (
+    '<a href="https://2gis.kz.evil.example/x">на карте</a> (2gis.kz.evil.example)'
+)
+assert bot.place_html("https://evil2gis.kz/x").endswith("(evil2gis.kz)")
+assert bot.place_html("https://www.google.com/search?q=x").endswith("(www.google.com)")
+assert bot.place_html("https://yandex.ru/").endswith("(yandex.ru)")
+assert bot.place_html("https://waze.com/ul?q=x").endswith("(waze.com)")
+# a venue name from a 2GIS page title
+assert bot.title_name("<title>Пинта, паб, улица Абая, 1, Алматы — 2ГИС</title>") == "Пинта"
+assert bot.title_name("<html><head><TITLE>\n Del &amp; Papa | 2GIS </TITLE>") == "Del & Papa"
+assert bot.title_name("<title>2ГИС</title>") is None and bot.title_name("no title") is None
+assert bot.title_name("<title>" + "я" * 100 + "</title>") is None and bot.title_name("<title>x <b>y</title>") is None
+assert bot.is_2gis_url("https://go.2gis.com/x") and bot.is_2gis_url("https://2gis.kz/almaty")
+assert not bot.is_2gis_url("http://2gis.kz/x") and not bot.is_2gis_url("https://evil.example/2gis.kz")
+assert not bot.is_2gis_url("https://2gis.kz.evil.example/") and not bot.is_2gis_url("https://127.0.0.1/")
+# a redirect out of 2GIS is not followed
+try:
+    bot._TwoGisOnly().redirect_request(NS(), None, 302, "Found", {}, "http://169.254.169.254/latest")
+    raise AssertionError("followed a redirect out of 2GIS")
+except bot.urllib.error.HTTPError:
+    pass
 # numbers too big for a date are not understood instead of crashing the handler
 assert bot.parse_when("99999999999 декабря", today) is None
 assert bot.parse_when("шашлыки 99999999999 декабря в 18:00", today, strict=False) == (None, T(18, 0))
@@ -474,6 +511,308 @@ count = conn.execute("SELECT COUNT(*) FROM meets").fetchone()[0]
 u, replies = group_update(5, "Бота", text="@hokage_meet_bot среда", reply_to=card)
 run(bot.on_mention(u, ctx))
 assert conn.execute("SELECT COUNT(*) FROM meets").fetchone()[0] == count
+
+# --- places: from a reply to a card, or from a mention
+PCHAT = -100424242
+PGROUP = NS(id=PCHAT, type="supergroup")
+
+
+def place_update(user_id, name, text=None, reply_to=None, sender_chat=None, **extra):
+    u, replies = group_update(user_id, name, sender_chat=sender_chat, text=text, reply_to=reply_to)
+    u.effective_chat.id = PCHAT
+    for k, v in extra.items():
+        setattr(u.effective_message, k, v)
+    return u, replies
+
+
+def place_card(meet_id, message_id):
+    conn.execute("UPDATE meets SET message_id = ? WHERE id = ?", (message_id, meet_id))
+    return NS(message_id=message_id, from_user=NS(id=4242, is_bot=True), text="📅", caption=None, sender_chat=None)
+
+
+def place_of(meet_id):
+    return bot.get_meet(conn, meet_id)["place"]
+
+
+def count_meets():
+    return conn.execute("SELECT COUNT(*) FROM meets").fetchone()[0]
+
+
+bot.fetch_2gis_title = lambda url: None  # no network in tests: the name is looked up in its own section below
+
+# what counts as a place
+M = lambda **kw: NS(text=kw.pop("text", None), caption=None, **kw)  # noqa: E731
+assert bot.place_of(M(text="https://go.2gis.com/AbC12")) == "https://go.2gis.com/AbC12"
+assert bot.place_of(M(text="смотрите https://yandex.kz/maps/-/CCU")) == "смотрите https://yandex.kz/maps/-/CCU"
+assert bot.place_of(M(text="https://maps.app.goo.gl/xyz")) and bot.place_of(
+    M(text="https://www.google.com/maps/place/x")
+)
+assert bot.place_of(M(text="ул. Абая 150, 2 этаж")) == "ул. Абая 150, 2 этаж"
+assert bot.place_of(M(text="Место: Del Papa")) == "Del Papa" and bot.place_of(M(text="📍 Del Papa")) == "Del Papa"
+assert bot.place_of(M(text="место https://example.com/x")) == "https://example.com/x"
+for chat_talk in [
+    "ахаха",
+    "https://youtube.com/watch?v=1",
+    "https://www.google.com/search?q=x",
+    "Место",
+    "Местность 5",
+    "ул",
+]:
+    assert bot.place_of(M(text=chat_talk)) is None, chat_talk
+assert (
+    bot.place_of(M(text="@hokage_meet_bot Место https://go.2gis.com/Q"), "hokage_meet_bot") == "https://go.2gis.com/Q"
+)
+assert bot.place_of(M(location=NS(longitude=76.9, latitude=43.2))) == "Точка на карте https://2gis.kz/geo/76.9,43.2"
+venue = M(
+    venue=NS(title="Del Papa", address="Абая 1", location=NS(longitude=76.9, latitude=43.2)),
+    location=NS(longitude=76.9, latitude=43.2),
+)
+assert bot.place_of(venue) == "Del Papa, Абая 1 https://2gis.kz/geo/76.9,43.2"
+assert len(bot.place_of(M(text="📍 " + "я" * 1000))) == bot.MAX_PLACE
+
+# a reply to a card with a link: the organizer's sets it, an admin's and the anonymous group's too, others only suggest
+p1 = bot.create_meet(conn, PCHAT, "Каток", 5, "Бота")
+pcard = place_card(p1, 5001)
+link = "https://go.2gis.com/AbC12"
+u, replies = place_update(2, "Олег", text=link, reply_to=pcard)
+run(bot.on_card_reply(u, ctx))
+assert place_of(p1) is None and "💡 Олег предлагает место:" in replies[0]  # a suggestion only
+offer = conn.execute("SELECT id, meet_id, place FROM place_offers ORDER BY id DESC").fetchone()
+assert offer[1:] == (p1, link)
+run(bot.accept_place(tap(f"p:{offer[0]}", 7, "Ами", PGROUP, 5002), ctx))  # not an editor
+assert answers[-1].startswith("Принять может") and place_of(p1) is None
+run(bot.accept_place(tap(f"p:{offer[0]}", 5, "Бота"), ctx))  # tapped outside the group
+assert answers[-1] == bot.STALE and place_of(p1) is None
+run(bot.accept_place(tap("p:99999", 5, "Бота", PGROUP, 5002), ctx))  # forged id
+assert answers[-1] == bot.STALE
+other_chat = tap(f"p:{offer[0]}", 5, "Бота", NS(id=-100999, type="supergroup"), 5002)
+run(bot.accept_place(other_chat, ctx))  # another group's message
+assert answers[-1] == bot.STALE and place_of(p1) is None
+run(bot.accept_place(tap(f"p:{offer[0]}", 5, "Бота", PGROUP, 5002), ctx))
+assert place_of(p1) == link and answers[-1][0] == "edit" and "Принято место" in answers[-1][1]
+assert f'href="{link}"' in fake_bot.edits[-1][2] and fake_bot.edits[-1][1] == 5001  # the card was refreshed
+assert conn.execute("SELECT COUNT(*) FROM place_offers WHERE id = ?", (offer[0],)).fetchone()[0] == 0
+run(bot.accept_place(tap(f"p:{offer[0]}", 5, "Бота", PGROUP, 5002), ctx))  # taken once
+assert answers[-1] == bot.STALE
+# the organizer sets it straight away, with the existing card refresh
+u, replies = place_update(5, "Бота", text="ул. Абая 150", reply_to=pcard)
+run(bot.on_card_reply(u, ctx))
+assert place_of(p1) == "ул. Абая 150" and replies[0].startswith("📍 Записал место: ул. Абая 150")
+assert "Где: ул. Абая 150" in fake_bot.edits[-1][2]
+# an admin
+fake_bot.admins.add(8)
+u, replies = place_update(8, "Админ", text="Место Del Papa", reply_to=pcard)
+run(bot.on_card_reply(u, ctx))
+assert place_of(p1) == "Del Papa"
+# the anonymous admin: the group itself (sender_chat.id == chat id) edits the card
+u, replies = place_update(1087968824, "Group", text=link, reply_to=pcard, sender_chat=NS(id=PCHAT, title="Герои БК"))
+run(bot.on_card_reply(u, ctx))
+assert place_of(p1) == link and replies[0].startswith("📍 Записал место")
+# another channel posting as itself is not the group
+u, replies = place_update(1, "Канал", text="ул. Достык 5", reply_to=pcard, sender_chat=NS(id=-100111, title="Канал"))
+run(bot.on_card_reply(u, ctx))
+assert place_of(p1) == link and "предлагает место" in replies[0]
+# a shared location and a venue
+u, replies = place_update(5, "Бота", reply_to=pcard, location=NS(longitude=76.9, latitude=43.2))
+run(bot.on_card_reply(u, ctx))
+assert place_of(p1) == "Точка на карте https://2gis.kz/geo/76.9,43.2"
+u, replies = place_update(2, "Олег", reply_to=pcard, venue=venue.venue, location=venue.location)
+run(bot.on_card_reply(u, ctx))
+assert (
+    place_of(p1).startswith("Точка")
+    and "Del Papa" in conn.execute("SELECT place FROM place_offers ORDER BY id DESC").fetchone()[0]
+)
+# day and place together: both set, or both suggested
+u, replies = place_update(5, "Бота", text="в субботу в 18:00 https://go.2gis.com/Z", reply_to=pcard)
+run(bot.on_card_reply(u, ctx))
+meet = bot.get_meet(conn, p1)
+assert meet["time"] == T(18, 0) and meet["place"] == "в субботу в 18:00 https://go.2gis.com/Z"
+assert "🕖 Записал" in replies[0] and "📍 Записал место" in replies[0]
+u, replies = place_update(2, "Олег", text="в воскресенье 19:00 https://go.2gis.com/Y", reply_to=pcard)
+run(bot.on_card_reply(u, ctx))
+assert bot.get_meet(conn, p1)["time"] == T(18, 0) and len(replies) == 2
+assert "предлагает: Вс" in replies[0] and "предлагает место" in replies[1]
+# a long place is cut and still escaped
+u, replies = place_update(5, "Бота", text="📍 <b>" + "я" * 1000, reply_to=pcard)
+run(bot.on_card_reply(u, ctx))
+assert len(place_of(p1)) == bot.MAX_PLACE and "&lt;b&gt;" in fake_bot.edits[-1][2]
+# plain chat talk and links that are not maps change nothing
+before = place_of(p1)
+for talk in ["ахаха", "https://youtube.com/watch?v=1"]:
+    u, replies = place_update(5, "Бота", text=talk, reply_to=pcard)
+    run(bot.on_card_reply(u, ctx))
+    assert replies == [] and place_of(p1) == before
+# suggestions are throttled per person, and the stored ones are capped
+bot._started.clear()
+bot.CREATE_LIMIT = 5  # the file raises it; the real limit is tested here
+n_offers = conn.execute("SELECT COUNT(*) FROM place_offers").fetchone()[0]
+for i in range(bot.CREATE_LIMIT + 3):
+    u, replies = place_update(30, "Спамер", text=f"ул. Абая {i + 1}", reply_to=pcard)
+    run(bot.on_card_reply(u, ctx))
+assert conn.execute("SELECT COUNT(*) FROM place_offers").fetchone()[0] == n_offers + bot.CREATE_LIMIT
+bot.CREATE_LIMIT = 1000
+bot._started.clear()
+with bot.db() as c2:
+    for _i in range(bot.MAX_OFFERS + 10):
+        bot.add_offer(c2, PCHAT, p1, (1, "x"), "p")
+assert conn.execute("SELECT COUNT(*) FROM place_offers WHERE chat_id = ?", (PCHAT,)).fetchone()[0] == bot.MAX_OFFERS
+# a closed card takes nothing
+conn.execute("UPDATE meets SET status = 'cancelled' WHERE id = ?", (p1,))
+u, replies = place_update(5, "Бота", text=link, reply_to=pcard)
+run(bot.on_card_reply(u, ctx))
+assert replies == [] and place_of(p1) != link
+conn.execute("UPDATE meets SET status = 'active' WHERE id = ?", (p1,))
+
+# "@bot Место ...": one active meetup gets the place, no new meetup is made
+count = count_meets()
+u, replies = place_update(5, "Бота", text=f"@hokage_meet_bot Место {link}")
+run(bot.on_mention(u, ctx))
+assert count_meets() == count and place_of(p1) == f"{link}" and replies[0].startswith("📍 Записал место")
+u, replies = place_update(2, "Олег", text="@hokage_meet_bot место ул. Абая 150")
+run(bot.on_mention(u, ctx))
+assert count_meets() == count and place_of(p1) == link and "предлагает место: ул. Абая 150" in replies[0]
+u, replies = place_update(5, "Бота", text="@hokage_meet_bot 📍 Del Papa")
+run(bot.on_mention(u, ctx))
+assert count_meets() == count and place_of(p1) == "Del Papa"
+# the anonymous admin (the group itself) from prod: a link after "Место"
+u, replies = place_update(
+    1087968824, "Group", text=f"@hokage_meet_bot Место {link}", sender_chat=NS(id=PCHAT, title="Герои БК")
+)
+run(bot.on_mention(u, ctx))
+assert count_meets() == count and place_of(p1) == link and replies[0].startswith("📍 Записал место")
+# "Место" alone: a hint, nothing created, nothing changed
+u, replies = place_update(5, "Бота", text="@hokage_meet_bot Место")
+run(bot.on_mention(u, ctx))
+assert count_meets() == count and place_of(p1) == link and "Место" in replies[0]
+# a reply to a message with a link and "Место" in the mention
+u, replies = place_update(
+    5,
+    "Бота",
+    text="@hokage_meet_bot место",
+    reply_to=M(text="вот https://go.2gis.com/R", message_id=1, from_user=NS(id=3, is_bot=False)),
+)
+run(bot.on_mention(u, ctx))
+assert count_meets() == count and place_of(p1) == "вот https://go.2gis.com/R"
+# a mention that is a reply to a card goes through the card path, once
+u, replies = place_update(5, "Бота", text=f"@hokage_meet_bot Место {link}", reply_to=pcard)
+run(bot.on_mention(u, ctx))
+assert count_meets() == count and replies == []
+run(bot.on_card_reply(u, ctx))
+assert count_meets() == count and place_of(p1) == link
+
+# no active meetup: no meetup titled "Место ..." either
+conn.execute("UPDATE meets SET status = 'cancelled' WHERE id = ?", (p1,))
+u, replies = place_update(5, "Бота", text=f"@hokage_meet_bot Место {link}")
+run(bot.on_mention(u, ctx))
+assert count_meets() == count and "Сначала нужна встреча" in replies[0]
+conn.execute("UPDATE meets SET status = 'active' WHERE id = ?", (p1,))
+
+# several active meetups: ask which one with buttons
+p2 = bot.create_meet(conn, PCHAT, "Кино", 6, "Диана")
+pcard2 = place_card(p2, 5003)
+u, replies = place_update(2, "Олег", text=f"@hokage_meet_bot Место {link}")
+sent = []
+
+
+async def keep_reply(text, **kw):
+    sent.append((text, kw))
+
+
+u.effective_message.reply_text = keep_reply
+run(bot.on_mention(u, ctx))
+assert count_meets() == count + 1 and place_of(p2) is None and place_of(p1) == link
+text, kw = sent[-1]
+buttons = [b for row in kw["reply_markup"].inline_keyboard for b in row]
+assert [b.text for b in buttons] == ["Кино", "Каток"] and "Для какой встречи" in text
+pick = next(b.callback_data for b in buttons if b.text == "Кино")
+offer_id = int(pick.split(":")[1])
+assert pick == f"q:{offer_id}:{p2}"
+# only the author or an admin picks; under another group's message or with a forged meetup nothing happens
+run(bot.choose_meet_for_place(tap(pick, 9, "Чужой", PGROUP, 5004), ctx))
+assert answers[-1].startswith("Выбрать может") and place_of(p2) is None
+run(bot.choose_meet_for_place(tap(pick, 2, "Олег"), ctx))
+assert answers[-1] == bot.STALE
+run(bot.choose_meet_for_place(tap(f"q:{offer_id}:{new}", 2, "Олег", PGROUP, 5004), ctx))  # a meetup of another chat
+assert answers[-1] == bot.STALE and place_of(p2) is None
+# the author is not an editor: the pick turns into a suggestion to accept
+run(bot.choose_meet_for_place(tap(pick, 2, "Олег", PGROUP, 5004), ctx))
+assert place_of(p2) is None and answers[-1][0] == "edit" and "Олег предлагает место" in answers[-1][1]
+run(bot.choose_meet_for_place(tap(pick, 2, "Олег", PGROUP, 5004), ctx))  # the buttons are used up
+assert answers[-1] == bot.STALE
+accept_id = conn.execute("SELECT id FROM place_offers WHERE meet_id = ?", (p2,)).fetchone()[0]
+run(bot.accept_place(tap(f"p:{accept_id}", 6, "Диана", PGROUP, 5004), ctx))
+assert place_of(p2) == link
+# an editor (the anonymous group) picks: set at once
+u, replies = place_update(
+    1087968824, "Group", text="@hokage_meet_bot Место Del Papa", sender_chat=NS(id=PCHAT, title="Герои БК")
+)
+u.effective_message.reply_text = keep_reply
+run(bot.on_mention(u, ctx))
+buttons = [b for row in sent[-1][1]["reply_markup"].inline_keyboard for b in row]
+pick = next(b.callback_data for b in buttons if b.text == "Каток")
+run(bot.choose_meet_for_place(tap(pick, 8, "Админ", PGROUP, 5004), ctx))  # a real admin taps for the group
+assert place_of(p1) == "Del Papa" and answers[-1][0] == "edit" and "Записал место" in answers[-1][1]
+# a bare 2GIS link gets the venue's name once, when it is saved; anything else is stored as typed
+asked = []
+
+
+def fake_title(url):
+    asked.append(url)
+    return "Пинта" if "pinta" in url else None
+
+
+bot.fetch_2gis_title = fake_title
+assert run(bot.named_place("https://go.2gis.com/pinta")) == "Пинта https://go.2gis.com/pinta"
+assert run(bot.named_place("  https://2gis.kz/almaty/pinta ")) == "Пинта https://2gis.kz/almaty/pinta"
+assert run(bot.named_place("https://go.2gis.com/unknown")) == "https://go.2gis.com/unknown"  # no name: the link
+asked.clear()
+for untouched in [
+    "Del Papa https://go.2gis.com/pinta",
+    "https://yandex.kz/maps/pinta",
+    "ул. Абая 1",
+    "https://evil.example/pinta",
+]:
+    assert run(bot.named_place(untouched)) == untouched
+assert asked == []  # nothing but a lone 2GIS link is looked up
+bot.fetch_2gis_title = lambda url: 1 / 0  # a broken lookup falls back silently
+assert run(bot.named_place("https://go.2gis.com/pinta")) == "https://go.2gis.com/pinta"
+import time as _time  # noqa: E402
+
+bot.TITLE_TIMEOUT = 0.05  # a hanging lookup is cut off
+bot.fetch_2gis_title = lambda url: _time.sleep(1) or "Поздно"
+assert run(bot.named_place("https://go.2gis.com/pinta")) == "https://go.2gis.com/pinta"
+bot.TITLE_TIMEOUT = 3
+bot.fetch_2gis_title = fake_title
+# the card shows "Пинта (2GIS)" for a link set from a reply, from a mention, and from an accepted suggestion
+u, replies = place_update(5, "Бота", text="https://go.2gis.com/pinta", reply_to=pcard)
+run(bot.on_card_reply(u, ctx))
+assert place_of(p1) == "Пинта https://go.2gis.com/pinta" and "Пинта</a> (2GIS)" in fake_bot.edits[-1][2]
+assert "Пинта</a> (2GIS)" in replies[0]
+u, replies = place_update(5, "Бота", text="@hokage_meet_bot Место https://go.2gis.com/pinta2")
+u.effective_message.reply_text = keep_reply
+bot.fetch_2gis_title = lambda url: "Другое"
+conn.execute("UPDATE meets SET status = 'cancelled' WHERE id != ?", (p1,))
+conn.execute("UPDATE meets SET status = 'active' WHERE id = ?", (p1,))
+run(bot.on_mention(u, ctx))
+assert place_of(p1) == "Другое https://go.2gis.com/pinta2"
+u, replies = place_update(2, "Олег", text="https://go.2gis.com/pinta3", reply_to=pcard)
+run(bot.on_card_reply(u, ctx))
+assert "Другое" not in replies[0] and "open" not in replies[0]  # a suggestion shows the link as sent
+offer_id = conn.execute("SELECT id FROM place_offers WHERE meet_id = ? ORDER BY id DESC", (p1,)).fetchone()[0]
+bot.fetch_2gis_title = lambda url: "Пинта"
+run(bot.accept_place(tap(f"p:{offer_id}", 5, "Бота", PGROUP, 5002), ctx))
+assert place_of(p1) == "Пинта https://go.2gis.com/pinta3" and "Пинта</a> (2GIS)" in answers[-1][1]
+bot.fetch_2gis_title = lambda url: None
+conn.execute("UPDATE meets SET status = 'active' WHERE chat_id = ?", (PCHAT,))
+
+# many meetups: only MAX_CHOICES buttons
+for i in range(bot.MAX_CHOICES + 2):
+    bot.create_meet(conn, PCHAT, f"Встреча {i}", 6, "Диана")
+bot._started.clear()
+u, replies = place_update(2, "Олег", text=f"@hokage_meet_bot Место {link}")
+u.effective_message.reply_text = keep_reply
+run(bot.on_mention(u, ctx))
+assert len([b for row in sent[-1][1]["reply_markup"].inline_keyboard for b in row]) == bot.MAX_CHOICES
 
 # --- a reply to a non-card message of the bot (the intro, /help) is a meetup request
 import logging  # noqa: E402
